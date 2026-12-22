@@ -1,0 +1,11 @@
+[package]
+name = "rootgate-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rootgate-agent"
+path = "src/main.rs"
+
+[dependencies]

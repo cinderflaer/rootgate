@@ -1,0 +1,39 @@
+/* Starter GTK4 theme for rootgate UAC overlay */
+
+window.rootgate-backdrop {
+    background-color: rgba(15, 14, 13, 0.72);
+}
+
+.rootgate-card {
+    background-color: #1f1e1d;
+    color: #dad7ce;
+    border: 1px solid #3a3835;
+    border-radius: 6px;
+    padding: 20px 24px;
+    min-width: 440px;
+}
+
+.rootgate-title {
+    font-size: 16px;
+    font-weight: 600;
+}
+
+.rootgate-command {
+    font-family: monospace;
+    background-color: #181715;
+    border: 1px solid #30302e;
+    border-radius: 4px;
+    padding: 8px 10px;
+}
+
+button.rootgate-allow {
+    background-color: #d97757;
+    color: #181715;
+    font-weight: 600;
+}
+
+button.rootgate-deny {
+    background-color: #262624;
+    color: #dad7ce;
+    border: 1px solid #3a3835;
+}
