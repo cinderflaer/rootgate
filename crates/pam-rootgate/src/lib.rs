@@ -28,13 +28,14 @@ use verify::{
 };
 
 const PAM_SUCCESS: c_int = 0;
-const PAM_AUTH_ERR: c_int = 7;
+const PAM_MAXTRIES: c_int = 11;
 const PAM_IGNORE: c_int = 25;
 
 const PAM_SERVICE: c_int = 1;
 const PAM_USER: c_int = 2;
 const PAM_RHOST: c_int = 4;
 const PAM_CONV: c_int = 5;
+const PAM_RUSER: c_int = 8;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 
 #[repr(C)]
@@ -403,6 +404,52 @@ fn connect_pinned_agent_socket(caller_uid: libc::uid_t) -> Result<UnixStream, &'
     UnixStream::connect(&proc_fd_path).map_err(|_| "failed to connect to pinned pam.sock")
 }
 
+fn lookup_uid_for_username(username: &str) -> Result<libc::uid_t, &'static str> {
+    let name_cstr = CString::new(username).map_err(|_| "invalid username")?;
+    let mut pwd: libc::passwd = unsafe { mem::zeroed() };
+    let mut pwd_buf = vec![0u8; 4096];
+    let mut pwd_res: *mut libc::passwd = ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwnam_r(
+            name_cstr.as_ptr(),
+            &mut pwd,
+            pwd_buf.as_mut_ptr().cast::<c_char>(),
+            pwd_buf.len(),
+            &mut pwd_res,
+        )
+    };
+    if rc != 0 || pwd_res.is_null() {
+        return Err("failed to resolve username to uid");
+    }
+    Ok(pwd.pw_uid)
+}
+
+/// Resolves the invoking desktop user's UID in `mode=socket`.
+///
+/// `sudo` calls `setresuid(0, 0, 0)` before `pam_authenticate`, so `getuid()` is 0.
+/// In that case we resolve `PAM_RUSER` (falling back to `PAM_USER`) and bind it against
+/// the kernel-tracked systemd session owner (`UID=<uid>` in `/run/systemd/sessions/<sid>`).
+fn resolve_socket_caller_uid(
+    pamh: *const PamHandle,
+    pam_user: &str,
+) -> Result<libc::uid_t, &'static str> {
+    let ruid = unsafe { libc::getuid() };
+    if ruid != 0 {
+        return Ok(ruid);
+    }
+
+    let ruser = get_pam_string_item(pamh, PAM_RUSER).ok();
+    let candidate = ruser
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pam_user);
+    let uid = lookup_uid_for_username(candidate)?;
+    if uid == 0 {
+        return Err("root caller does not use desktop socket consent");
+    }
+    Ok(uid)
+}
+
 fn run_socket_consent(
     pamh: *const PamHandle,
     service: &str,
@@ -412,9 +459,10 @@ fn run_socket_consent(
     if !pam_rhost_is_local(pamh) {
         return Err("remote PAM_RHOST session not permitted for local GUI consent");
     }
-    verify_local_graphical_session()?;
 
-    let caller_uid = unsafe { libc::getuid() };
+    let caller_uid = resolve_socket_caller_uid(pamh, pam_user)?;
+    verify_local_graphical_session(caller_uid)?;
+
     let caller_name = verify_user_and_group(caller_uid, pam_user, &cfg.allowed_group)?;
     let mut stream = connect_pinned_agent_socket(caller_uid)?;
 
@@ -578,7 +626,7 @@ pub unsafe extern "C" fn pam_sm_authenticate(
     let result = std::panic::catch_unwind(|| authenticate_impl(pamh, argc, argv));
     match result {
         Ok(Ok(PamOutcome::Allow)) => PAM_SUCCESS,
-        Ok(Ok(PamOutcome::Deny)) => PAM_AUTH_ERR,
+        Ok(Ok(PamOutcome::Deny)) => PAM_MAXTRIES,
         Ok(Err(_)) | Err(_) => PAM_IGNORE,
     }
 }

@@ -284,16 +284,21 @@ pub fn cgroup_matches_suffix(raw_cgroup: &str, required_suffix: &str) -> bool {
 
 /// Validates systemd-logind session file contents (`/run/systemd/sessions/<id>`):
 /// must be a local (`REMOTE=0`), active (`ACTIVE=1` or `STATE=active`) graphical session
-/// (`TYPE=wayland` or `TYPE=x11`). Prevents SSH or background TTY `sudo` from popping the
-/// local desktop overlay.
-pub fn session_is_local_active_graphical(raw_session: &str) -> bool {
+/// (`TYPE=wayland` or `TYPE=x11`) belonging to `expected_uid` (`UID=<uid>`).
+/// Prevents SSH or background TTY `sudo` from popping the local desktop overlay, and binds
+/// `sudo` (which calls `setuid(0)` before PAM) back to the kernel-tracked session owner.
+pub fn session_is_local_active_graphical(raw_session: &str, expected_uid: libc::uid_t) -> bool {
+    let mut uid_ok = false;
     let mut remote_ok = false;
     let mut active_ok = false;
     let mut graphical_ok = false;
+    let expected_uid_str = expected_uid.to_string();
 
     for line in raw_session.lines() {
         let trimmed = line.trim();
-        if let Some(v) = trimmed.strip_prefix("REMOTE=") {
+        if let Some(v) = trimmed.strip_prefix("UID=") {
+            uid_ok = v == expected_uid_str;
+        } else if let Some(v) = trimmed.strip_prefix("REMOTE=") {
             remote_ok = v == "0" || v == "no";
         } else if let Some(v) = trimmed.strip_prefix("ACTIVE=") {
             if v == "1" || v == "yes" {
@@ -308,10 +313,10 @@ pub fn session_is_local_active_graphical(raw_session: &str) -> bool {
         }
     }
 
-    remote_ok && active_ok && graphical_ok
+    uid_ok && remote_ok && active_ok && graphical_ok
 }
 
-pub fn verify_local_graphical_session() -> Result<(), &'static str> {
+pub fn verify_local_graphical_session(expected_uid: libc::uid_t) -> Result<(), &'static str> {
     let mut sid_raw = String::new();
     fs::File::open("/proc/self/sessionid")
         .map_err(|_| "cannot open /proc/self/sessionid")?
@@ -333,10 +338,10 @@ pub fn verify_local_graphical_session() -> Result<(), &'static str> {
         .read_to_string(&mut session_buf)
         .map_err(|_| "cannot read systemd session metadata")?;
 
-    if session_is_local_active_graphical(&session_buf) {
+    if session_is_local_active_graphical(&session_buf, expected_uid) {
         Ok(())
     } else {
-        Err("caller session is not a local active graphical session")
+        Err("caller session is not a local active graphical session for this user")
     }
 }
 
@@ -624,14 +629,15 @@ mod tests {
         assert!(cgroup_matches_suffix(cg, "/rootgate-agent.service"));
         assert!(!cgroup_matches_suffix(cg, "/other.service"));
 
-        let wayland_session = "ACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=wayland\nCLASS=user\n";
-        assert!(session_is_local_active_graphical(wayland_session));
+        let wayland_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=wayland\nCLASS=user\n";
+        assert!(session_is_local_active_graphical(wayland_session, 1000));
+        assert!(!session_is_local_active_graphical(wayland_session, 1001));
 
-        let ssh_session = "ACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n";
-        assert!(!session_is_local_active_graphical(ssh_session));
+        let ssh_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n";
+        assert!(!session_is_local_active_graphical(ssh_session, 1000));
 
-        let vt_tty = "ACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=tty\nCLASS=user\n";
-        assert!(!session_is_local_active_graphical(vt_tty));
+        let vt_tty = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=tty\nCLASS=user\n";
+        assert!(!session_is_local_active_graphical(vt_tty, 1000));
     }
 
     #[test]

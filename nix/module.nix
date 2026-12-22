@@ -104,10 +104,10 @@ in
 
     security.pam.services.sudo.rules.auth.rootgate = lib.mkIf cfg.sudoConsent {
       # Run directly before NixOS's default pam_unix rule (order 11700).
-      # Allow -> done, explicit Deny -> die (no fallback password prompt),
+      # Allow -> done, explicit Deny -> PAM_MAXTRIES/die (stops sudo immediately with no retry loop),
       # unavailable/SSH/TTY -> ignore (clean fallback to pam_unix password auth).
       order = 11500;
-      control = "[success=done auth_err=die default=ignore]";
+      control = "[success=done maxtries=die default=ignore]";
       modulePath = "${cfg.package}/lib/security/pam_rootgate.so";
       args =
         [
