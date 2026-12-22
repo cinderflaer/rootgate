@@ -31,8 +31,6 @@ const PAM_SUCCESS: c_int = 0;
 const PAM_AUTH_ERR: c_int = 7;
 const PAM_IGNORE: c_int = 25;
 
-const PAM_SILENT: c_int = 0x8000;
-
 const PAM_SERVICE: c_int = 1;
 const PAM_USER: c_int = 2;
 const PAM_RHOST: c_int = 4;
@@ -151,14 +149,28 @@ fn get_pam_string_item(pamh: *const PamHandle, item_type: c_int) -> Result<Strin
         .map_err(|_| "pam item is not valid utf-8")
 }
 
-fn pam_rhost_is_empty(pamh: *const PamHandle) -> bool {
+fn pam_rhost_is_local(pamh: *const PamHandle) -> bool {
     let mut ptr_val: *const c_void = ptr::null();
     let rc = unsafe { pam_get_item(pamh, PAM_RHOST, &mut ptr_val) };
     if rc != PAM_SUCCESS || ptr_val.is_null() {
         return true;
     }
     let cstr = unsafe { CStr::from_ptr(ptr_val.cast::<c_char>()) };
-    cstr.to_bytes().is_empty()
+    let Ok(rhost) = cstr.to_str() else {
+        return false;
+    };
+    if rhost.is_empty() || rhost == "localhost" {
+        return true;
+    }
+    let mut host_buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(host_buf.as_mut_ptr().cast::<c_char>(), host_buf.len()) };
+    if rc != 0 {
+        return false;
+    }
+    let nul_pos = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
+    std::str::from_utf8(&host_buf[..nul_pos])
+        .map(|local| local == rhost)
+        .unwrap_or(false)
 }
 
 fn verify_user_and_group(
@@ -397,7 +409,7 @@ fn run_socket_consent(
     pam_user: &str,
     cfg: &PamConfig,
 ) -> Result<PamOutcome, &'static str> {
-    if !pam_rhost_is_empty(pamh) {
+    if !pam_rhost_is_local(pamh) {
         return Err("remote PAM_RHOST session not permitted for local GUI consent");
     }
     verify_local_graphical_session()?;
@@ -463,15 +475,11 @@ fn run_socket_consent(
 
 fn authenticate_impl(
     pamh: *const PamHandle,
-    flags: c_int,
     argc: c_int,
     argv: *const *const c_char,
 ) -> Result<PamOutcome, &'static str> {
     if pamh.is_null() {
         return Err("null pam handle");
-    }
-    if (flags & PAM_SILENT) != 0 {
-        return Err("PAM_SILENT set; skipping interactive GUI consent");
     }
     if argc < 0 || (argc > 0 && argv.is_null()) {
         return Err("invalid pam argv");
@@ -563,11 +571,11 @@ fn authenticate_impl(
 #[no_mangle]
 pub unsafe extern "C" fn pam_sm_authenticate(
     pamh: *mut PamHandle,
-    flags: c_int,
+    _flags: c_int,
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
-    let result = std::panic::catch_unwind(|| authenticate_impl(pamh, flags, argc, argv));
+    let result = std::panic::catch_unwind(|| authenticate_impl(pamh, argc, argv));
     match result {
         Ok(Ok(PamOutcome::Allow)) => PAM_SUCCESS,
         Ok(Ok(PamOutcome::Deny)) => PAM_AUTH_ERR,
