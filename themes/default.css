@@ -1,73 +1,125 @@
 /* Default GTK4 theme for rootgate UAC overlay.
- * Copy to ~/.config/rootgate/theme.css to customize — changes reload on every prompt.
+ * Copy to ~/.config/rootgate/theme.css to customize — changes hot-reload on every prompt.
+ *
+ * Tip for Hyprland frosted-glass backdrop:
+ *   layerrule = blur, rootgate
+ *   layerrule = ignorealpha 0.2, rootgate
  */
 
 window.rootgate-backdrop {
-    background-color: rgba(16, 15, 14, 0.78);
+    background-color: rgba(12, 11, 10, 0.72);
+    background-image: none;
+    box-shadow: none;
 }
 
 window.rootgate-card-layer {
     background-color: transparent;
+    background-image: none;
+    box-shadow: none;
 }
 
 .rootgate-card {
-    background-color: #1f1e1d;
-    color: #dad7ce;
-    border: 1px solid #3a3835;
-    border-radius: 6px;
-    padding: 22px 24px;
-    min-width: 460px;
-    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    background-color: #1c1b1a;
+    background-image: none;
+    color: #ece9e1;
+    border: 1px solid #383532;
+    border-top: 3px solid #d97757;
+    border-radius: 10px;
+    padding: 24px 26px 20px 26px;
+    min-width: 480px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.rootgate-header {
+    margin-bottom: 2px;
+}
+
+.rootgate-icon-wrap {
+    background-color: rgba(217, 119, 87, 0.14);
+    background-image: none;
+    border: 1px solid rgba(217, 119, 87, 0.32);
+    border-radius: 8px;
+    padding: 10px;
+    color: #d97757;
+}
+
+.rootgate-icon {
+    color: #d97757;
 }
 
 .rootgate-badge {
     color: #d97757;
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 700;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.1em;
 }
 
 .rootgate-title {
-    color: #ece9e1;
-    font-size: 16px;
-    font-weight: 600;
+    color: #f3f0e8;
+    font-size: 17px;
+    font-weight: 700;
 }
 
 .rootgate-message {
-    color: #b5b0a6;
+    color: #a9a49a;
     font-size: 13px;
+    margin-top: 2px;
+}
+
+scrolledwindow.rootgate-scroll,
+scrolledwindow.rootgate-scroll viewport {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
 }
 
 .rootgate-details {
-    background-color: #181715;
-    border: 1px solid #30302e;
-    border-radius: 4px;
-    padding: 12px 14px;
+    background-color: #141312;
+    background-image: none;
+    border: 1px solid #2d2b28;
+    border-radius: 8px;
+    padding: 12px 16px;
+}
+
+.rootgate-meta-row {
+    padding: 4px 0;
 }
 
 .rootgate-meta-key {
-    color: #8f8a80;
+    color: #7d7870;
     font-size: 11px;
     font-weight: 600;
+    letter-spacing: 0.04em;
+    min-width: 74px;
 }
 
 .rootgate-meta-val {
-    color: #dad7ce;
+    color: #dedad0;
     font-size: 12px;
 }
 
 .rootgate-command {
     font-family: monospace;
     font-size: 12px;
-    color: #e5a287;
+    color: #e8a489;
 }
 
+.rootgate-password-box {
+    margin-top: 2px;
+}
+
+entry.rootgate-password-entry,
+passwordentry.rootgate-password-entry,
 .rootgate-password-entry {
-    background-color: #181715;
-    color: #ece9e1;
-    border: 1px solid #45423d;
-    border-radius: 4px;
+    background-color: #141312;
+    background-image: none;
+    color: #f3f0e8;
+    border: 1px solid #3e3b37;
+    border-radius: 6px;
     padding: 6px 10px;
+    box-shadow: none;
+    caret-color: #d97757;
 }
 
 .rootgate-password-entry:focus-within {
@@ -75,47 +127,85 @@ window.rootgate-card-layer {
 }
 
 .rootgate-status {
-    color: #b5b0a6;
+    color: #a9a49a;
     font-size: 12px;
 }
 
 .rootgate-error {
-    color: #e06c65;
+    color: #e5736b;
     font-weight: 600;
 }
 
-.rootgate-actions {
-    margin-top: 6px;
+separator.rootgate-divider {
+    background-color: #2b2926;
+    background-image: none;
+    min-height: 1px;
+    margin-top: 4px;
+    margin-bottom: 2px;
+}
+
+.rootgate-footer {
+    margin-top: 2px;
+}
+
+.rootgate-hint {
+    color: #757068;
+    font-size: 11px;
 }
 
 button.rootgate-deny,
 button.rootgate-allow {
-    border-radius: 4px;
-    padding: 8px 18px;
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
+    border-radius: 6px;
+    padding: 9px 20px;
     font-size: 13px;
     font-weight: 600;
+    min-width: 92px;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 button.rootgate-deny {
-    background-color: #262624;
-    color: #dad7ce;
-    border: 1px solid #3a3835;
+    background-color: #262523;
+    color: #dcd8cf;
+    border: 1px solid #3f3c38;
 }
 
 button.rootgate-deny:hover {
-    background-color: #30302e;
+    background-color: #32302d;
+    border-color: #55504a;
+    color: #f3f0e8;
+}
+
+button.rootgate-deny:active {
+    background-color: #201f1d;
+}
+
+button.rootgate-deny:focus-visible {
+    border-color: #757068;
 }
 
 button.rootgate-allow {
     background-color: #d97757;
-    color: #181715;
-    border: 1px solid #d97757;
+    color: #161514;
+    border: 1px solid #e28667;
+    font-weight: 700;
 }
 
 button.rootgate-allow:hover {
-    background-color: #e58869;
+    background-color: #e48768;
+    border-color: #ec9a7f;
+    color: #121110;
+}
+
+button.rootgate-allow:active {
+    background-color: #c6684a;
 }
 
 button.rootgate-allow:disabled {
-    opacity: 0.45;
+    background-color: #4f352c;
+    border-color: #4f352c;
+    color: #9e8a82;
 }

@@ -124,12 +124,14 @@ fn main() {
         }
     };
 
-    #[cfg(debug_assertions)]
-    if !opts.allow_dump {
+    if !opts.demo {
+        #[cfg(debug_assertions)]
+        if !opts.allow_dump {
+            harden_process();
+        }
+        #[cfg(not(debug_assertions))]
         harden_process();
     }
-    #[cfg(not(debug_assertions))]
-    harden_process();
 
     let app_id = if opts.demo {
         "dev.xenoo.RootgateAgent.Demo"

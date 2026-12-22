@@ -12,6 +12,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
     EventControllerKey, Image, Label, Orientation, PasswordEntry, PolicyType, ScrolledWindow,
+    Separator,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use tokio::sync::oneshot;
@@ -217,11 +218,13 @@ impl PromptController {
         let mut windows = Vec::new();
 
         // Build primary overlay window with the UAC card.
+        // IMPORTANT: resizable(true) is required so GTK4 stretches anchored layer-shell
+        // surfaces to full monitor dimensions instead of pinning a tiny box at (0, 0).
         let main_win = ApplicationWindow::builder()
             .application(&self.app)
             .title("rootgate")
             .decorated(false)
-            .resizable(false)
+            .resizable(true)
             .build();
 
         let monitors: Vec<gdk::Monitor> = gdk::Display::default()
@@ -234,12 +237,12 @@ impl PromptController {
             .unwrap_or_default();
 
         if use_layer_shell {
-            // Dim every connected monitor (Secure Desktop style).
+            // Dim every connected monitor edge-to-edge (Secure Desktop style).
             for monitor in &monitors {
                 let dim_win = ApplicationWindow::builder()
                     .application(&self.app)
                     .decorated(false)
-                    .resizable(false)
+                    .resizable(true)
                     .build();
                 dim_win.add_css_class("rootgate-backdrop");
                 let empty_surface = GtkBox::new(Orientation::Vertical, 0);
@@ -251,8 +254,8 @@ impl PromptController {
                 windows.push(dim_win);
             }
 
-            // Place the interactive card on the compositor's focused monitor (set_monitor(None))
-            // with a transparent surface so it doesn't double-dim over the backdrop layer.
+            // Full-screen transparent interactive layer on the focused monitor (set_monitor(None))
+            // so root_center positions the UAC card dead-center without double-dimming.
             main_win.add_css_class("rootgate-card-layer");
             configure_overlay_window(&main_win, KeyboardMode::Exclusive);
         } else {
@@ -266,45 +269,59 @@ impl PromptController {
         root_center.set_hexpand(true);
         root_center.set_vexpand(true);
 
-        let card = GtkBox::new(Orientation::Vertical, 14);
+        let card = GtkBox::new(Orientation::Vertical, 16);
         card.add_css_class("rootgate-card");
 
-        // Header
-        let header = GtkBox::new(Orientation::Vertical, 6);
+        // Header: icon badge + title stack
+        let header = GtkBox::new(Orientation::Vertical, 10);
         header.add_css_class("rootgate-header");
 
-        let badge_row = GtkBox::new(Orientation::Horizontal, 8);
-        badge_row.set_valign(Align::Center);
-        if !request.icon_name.trim().is_empty() {
-            let icon = Image::from_icon_name(request.icon_name.trim());
-            icon.add_css_class("rootgate-icon");
-            icon.set_pixel_size(16);
-            badge_row.append(&icon);
-        }
+        let header_top = GtkBox::new(Orientation::Horizontal, 14);
+        header_top.set_valign(Align::Center);
 
-        let badge = Label::new(Some("ADMINISTRATOR PRIVILEGE REQUEST"));
+        let icon_name = if request.icon_name.trim().is_empty() {
+            "security-high-symbolic"
+        } else {
+            request.icon_name.trim()
+        };
+        let icon_wrap = GtkBox::new(Orientation::Horizontal, 0);
+        icon_wrap.add_css_class("rootgate-icon-wrap");
+        icon_wrap.set_valign(Align::Center);
+        let icon = Image::from_icon_name(icon_name);
+        icon.add_css_class("rootgate-icon");
+        icon.set_pixel_size(22);
+        icon_wrap.append(&icon);
+        header_top.append(&icon_wrap);
+
+        let title_col = GtkBox::new(Orientation::Vertical, 3);
+        title_col.set_valign(Align::Center);
+        title_col.set_hexpand(true);
+
+        let badge = Label::new(Some("ROOT ELEVATION"));
         badge.add_css_class("rootgate-badge");
         badge.set_halign(Align::Start);
-        badge_row.append(&badge);
 
-        let title = Label::new(Some("Allow this application to run with root rights?"));
+        let title = Label::new(Some("Allow this app to run with root rights?"));
         title.add_css_class("rootgate-title");
         title.set_halign(Align::Start);
         title.set_wrap(true);
-        title.set_max_width_chars(56);
+        title.set_max_width_chars(46);
         title.set_xalign(0.0);
+
+        title_col.append(&badge);
+        title_col.append(&title);
+        header_top.append(&title_col);
 
         let message_lbl = Label::new(Some(&request.message));
         message_lbl.add_css_class("rootgate-message");
         message_lbl.set_halign(Align::Start);
         message_lbl.set_wrap(true);
-        message_lbl.set_max_width_chars(62);
+        message_lbl.set_max_width_chars(56);
         message_lbl.set_lines(4);
         message_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         message_lbl.set_xalign(0.0);
 
-        header.append(&badge_row);
-        header.append(&title);
+        header.append(&header_top);
         header.append(&message_lbl);
         card.append(&header);
 
@@ -312,19 +329,20 @@ impl PromptController {
         let details_box = GtkBox::new(Orientation::Vertical, 6);
         details_box.add_css_class("rootgate-details");
 
-        details_box.append(&meta_row("Action", &request.action_id, false));
-        details_box.append(&meta_row("Identity", &request.target_user, false));
         if let Some(cmd) = &request.command {
             details_box.append(&meta_row("Command", cmd, true));
         }
+        details_box.append(&meta_row("Action", &request.action_id, false));
+        details_box.append(&meta_row("User", &request.target_user, false));
 
         let details_scroll = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
             .propagate_natural_height(true)
-            .max_content_height(220)
+            .max_content_height(200)
             .child(&details_box)
             .build();
+        details_scroll.add_css_class("rootgate-scroll");
         card.append(&details_scroll);
 
         // Password / text fallback container (hidden unless PAM prompts for input).
@@ -359,7 +377,21 @@ impl PromptController {
         status_label.set_visible(false);
         card.append(&status_label);
 
-        // Action buttons
+        // Divider + Footer action bar
+        let divider = Separator::new(Orientation::Horizontal);
+        divider.add_css_class("rootgate-divider");
+        card.append(&divider);
+
+        let footer = GtkBox::new(Orientation::Horizontal, 12);
+        footer.add_css_class("rootgate-footer");
+        footer.set_valign(Align::Center);
+
+        let hint = Label::new(Some("Esc to deny"));
+        hint.add_css_class("rootgate-hint");
+        hint.set_halign(Align::Start);
+        hint.set_hexpand(true);
+        footer.append(&hint);
+
         let actions = GtkBox::new(Orientation::Horizontal, 10);
         actions.add_css_class("rootgate-actions");
         actions.set_halign(Align::End);
@@ -376,7 +408,8 @@ impl PromptController {
 
         actions.append(&deny_btn);
         actions.append(&allow_btn);
-        card.append(&actions);
+        footer.append(&actions);
+        card.append(&footer);
 
         root_center.append(&card);
         main_win.set_child(Some(&root_center));
@@ -649,6 +682,11 @@ impl PromptController {
         for win in windows.iter().rev() {
             win.present();
         }
+        if demo_password {
+            password_entry.grab_focus();
+        } else {
+            deny_btn.grab_focus();
+        }
     }
 }
 
@@ -665,10 +703,15 @@ fn configure_overlay_window(win: &ApplicationWindow, keyboard: KeyboardMode) {
 }
 
 fn meta_row(key: &str, value: &str, monospace: bool) -> GtkBox {
-    let row = GtkBox::new(Orientation::Vertical, 2);
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    row.add_css_class("rootgate-meta-row");
+    row.set_valign(Align::Start);
+
     let k = Label::new(Some(key));
     k.add_css_class("rootgate-meta-key");
     k.set_halign(Align::Start);
+    k.set_xalign(0.0);
+    k.set_valign(Align::Start);
 
     let v = Label::new(Some(value));
     v.add_css_class(if monospace {
@@ -677,11 +720,11 @@ fn meta_row(key: &str, value: &str, monospace: bool) -> GtkBox {
         "rootgate-meta-val"
     });
     v.set_halign(Align::Start);
+    v.set_hexpand(true);
     v.set_wrap(true);
     v.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    v.set_max_width_chars(56);
+    v.set_max_width_chars(48);
     v.set_xalign(0.0);
-    v.set_selectable(true);
 
     row.append(&k);
     row.append(&v);
