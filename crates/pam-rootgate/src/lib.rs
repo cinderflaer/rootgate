@@ -1,27 +1,41 @@
-//! PAM module (`pam_rootgate.so`) for one-time click-to-approve Polkit consent.
+//! PAM module (`pam_rootgate.so`) for one-time click-to-approve elevation consent.
 //!
-//! Designed to be configured as `auth sufficient pam_rootgate.so agent_exe=/abs/path`
-//! ahead of `pam_unix.so` in `/etc/pam.d/polkit-1`. Any verification failure returns
-//! `PAM_IGNORE` so PAM falls back safely to standard password authentication.
+//! Supports two modes:
+//! - `mode=conv` (default, for `/etc/pam.d/polkit-1`): verifies Polkit's agent-helper peer
+//!   process and runs a nonce challenge over `PAM_CONV`.
+//! - `mode=socket` (for `/etc/pam.d/sudo`): verifies local active graphical session + `O_NOFOLLOW`
+//!   dirfd-pinned `/run/user/<uid>/rootgate/pam.sock`, authenticates the `rootgate-agent` peer via
+//!   `SO_PEERCRED` + `/proc/<pid>`, requests interactive Allow/Deny consent, and returns
+//!   `PAM_SUCCESS` (Allow), `PAM_AUTH_ERR` (explicit user Deny), or `PAM_IGNORE` (SSH/TTY/headless
+//!   or unavailable agent -> clean fallback to `pam_unix`).
 
 pub mod verify;
 
 use std::ffi::{CStr, CString};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int, c_void};
+use std::os::unix::net::UnixStream;
 use std::ptr;
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::time::Duration;
 
 use verify::{
-    constant_time_eq, encode_hex_lower, expected_response, verify_agent_process, PamConfig,
-    CONSENT_CHALLENGE_PREFIX,
+    constant_time_eq, encode_hex_lower, expected_response, read_self_cmdline, sanitize_single_line,
+    verify_agent_process, verify_local_graphical_session, volatile_zero_bytes, AuthMode, PamConfig,
+    SecretBuf, CONSENT_CHALLENGE_PREFIX, SOCKET_DENIED_RESPONSE, SOCKET_PROTOCOL_HEADER,
 };
 
 const PAM_SUCCESS: c_int = 0;
+const PAM_AUTH_ERR: c_int = 7;
 const PAM_IGNORE: c_int = 25;
+
+const PAM_SILENT: c_int = 0x8000;
 
 const PAM_SERVICE: c_int = 1;
 const PAM_USER: c_int = 2;
+const PAM_RHOST: c_int = 4;
 const PAM_CONV: c_int = 5;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 
@@ -70,9 +84,13 @@ struct CallerCreds {
     uid: libc::uid_t,
 }
 
-fn identify_caller() -> Result<CallerCreds, &'static str> {
-    // Primary path: modern Polkit (125+) uses systemd socket activation
-    // (/run/polkit/agent-helper.socket) with the accepted Unix socket on STDIN_FILENO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PamOutcome {
+    Allow,
+    Deny,
+}
+
+fn peer_creds_for_fd(fd: i32) -> Option<CallerCreds> {
     let mut ucred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -81,7 +99,7 @@ fn identify_caller() -> Result<CallerCreds, &'static str> {
     let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
-            libc::STDIN_FILENO,
+            fd,
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
             (&mut ucred as *mut libc::ucred).cast::<c_void>(),
@@ -89,10 +107,18 @@ fn identify_caller() -> Result<CallerCreds, &'static str> {
         )
     };
     if rc == 0 && len as usize == mem::size_of::<libc::ucred>() && ucred.pid > 1 {
-        return Ok(CallerCreds {
+        Some(CallerCreds {
             pid: ucred.pid,
             uid: ucred.uid,
-        });
+        })
+    } else {
+        None
+    }
+}
+
+fn identify_polkit_caller() -> Result<CallerCreds, &'static str> {
+    if let Some(creds) = peer_creds_for_fd(libc::STDIN_FILENO) {
+        return Ok(creds);
     }
 
     // Fallback path: legacy setuid polkit-agent-helper-1 spawned over a pipe.
@@ -125,12 +151,21 @@ fn get_pam_string_item(pamh: *const PamHandle, item_type: c_int) -> Result<Strin
         .map_err(|_| "pam item is not valid utf-8")
 }
 
+fn pam_rhost_is_empty(pamh: *const PamHandle) -> bool {
+    let mut ptr_val: *const c_void = ptr::null();
+    let rc = unsafe { pam_get_item(pamh, PAM_RHOST, &mut ptr_val) };
+    if rc != PAM_SUCCESS || ptr_val.is_null() {
+        return true;
+    }
+    let cstr = unsafe { CStr::from_ptr(ptr_val.cast::<c_char>()) };
+    cstr.to_bytes().is_empty()
+}
+
 fn verify_user_and_group(
     caller_uid: libc::uid_t,
     pam_user: &str,
     allowed_group: &str,
-) -> Result<(), &'static str> {
-    // Look up caller passwd entry.
+) -> Result<String, &'static str> {
     let mut pwd: libc::passwd = unsafe { mem::zeroed() };
     let mut pwd_buf = vec![0u8; 4096];
     let mut pwd_res: *mut libc::passwd = ptr::null_mut();
@@ -149,14 +184,13 @@ fn verify_user_and_group(
     let caller_name_cstr = unsafe { CStr::from_ptr(pwd.pw_name) };
     let caller_name = caller_name_cstr
         .to_str()
-        .map_err(|_| "caller username not utf-8")?;
+        .map_err(|_| "caller username not utf-8")?
+        .to_string();
 
-    // Only permit authenticating as oneself or root (when authorized in allowed_group).
     if pam_user != caller_name && pam_user != "root" {
         return Err("pam_user does not match caller or root");
     }
 
-    // Look up allowed_group gid (growing buffer on ERANGE for large groups).
     let group_cstr = CString::new(allowed_group).map_err(|_| "invalid group name")?;
     let mut grp: libc::group = unsafe { mem::zeroed() };
     let mut grp_buf_len = 8192usize;
@@ -182,29 +216,17 @@ fn verify_user_and_group(
         break grp.gr_gid;
     };
 
-    // Fetch supplementary groups for caller.
     let mut ngroups: c_int = 32;
     let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
-    let rc = unsafe {
-        libc::getgrouplist(
-            pwd.pw_name,
-            pwd.pw_gid,
-            groups.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
+    let rc =
+        unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, groups.as_mut_ptr(), &mut ngroups) };
     if rc < 0 {
         if ngroups <= 0 || ngroups > 4096 {
             return Err("unreasonable group count");
         }
         groups.resize(ngroups as usize, 0);
         let rc2 = unsafe {
-            libc::getgrouplist(
-                pwd.pw_name,
-                pwd.pw_gid,
-                groups.as_mut_ptr(),
-                &mut ngroups,
-            )
+            libc::getgrouplist(pwd.pw_name, pwd.pw_gid, groups.as_mut_ptr(), &mut ngroups)
         };
         if rc2 < 0 {
             return Err("getgrouplist failed");
@@ -213,7 +235,7 @@ fn verify_user_and_group(
     groups.truncate(ngroups.max(0) as usize);
 
     if groups.contains(&target_gid) {
-        Ok(())
+        Ok(caller_name)
     } else {
         Err("caller is not a member of allowed group")
     }
@@ -244,7 +266,7 @@ fn fill_random(buf: &mut [u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn run_consent_challenge(pamh: *const PamHandle) -> Result<(), &'static str> {
+fn run_conv_consent_challenge(pamh: *const PamHandle) -> Result<(), &'static str> {
     let mut conv_ptr: *const c_void = ptr::null();
     let rc = unsafe { pam_get_item(pamh, PAM_CONV, &mut conv_ptr) };
     if rc != PAM_SUCCESS || conv_ptr.is_null() {
@@ -256,12 +278,15 @@ fn run_consent_challenge(pamh: *const PamHandle) -> Result<(), &'static str> {
     let mut nonce_raw = [0u8; 24];
     fill_random(&mut nonce_raw)?;
     let nonce_hex = encode_hex_lower(&nonce_raw);
-    let prompt_str = format!("{CONSENT_CHALLENGE_PREFIX}{nonce_hex}");
-    let prompt_cstr = CString::new(prompt_str).map_err(|_| "prompt cstring error")?;
+    volatile_zero_bytes(&mut nonce_raw);
+
+    let prompt_buf = SecretBuf::from_string(format!("{CONSENT_CHALLENGE_PREFIX}{nonce_hex}\0"));
+    let expected = SecretBuf::from_string(expected_response(&nonce_hex));
+    drop(SecretBuf::from_string(nonce_hex));
 
     let msg = PamMessage {
         msg_style: PAM_PROMPT_ECHO_OFF,
-        msg: prompt_cstr.as_ptr(),
+        msg: prompt_buf.as_bytes().as_ptr().cast::<c_char>(),
     };
     let mut msg_ptr: *const PamMessage = &msg;
     let mut resp_ptr: *mut PamResponse = ptr::null_mut();
@@ -271,13 +296,11 @@ fn run_consent_challenge(pamh: *const PamHandle) -> Result<(), &'static str> {
         return Err("PAM conversation failed");
     }
 
-    let expected = expected_response(&nonce_hex);
     let matched = unsafe {
         let resp = &*resp_ptr;
         let ok = if !resp.resp.is_null() {
             let bytes = CStr::from_ptr(resp.resp).to_bytes();
             let eq = constant_time_eq(bytes, expected.as_bytes());
-            // Volatile zeroize response buffer before freeing to prevent dead-store elimination.
             let raw = resp.resp.cast::<u8>();
             for i in 0..bytes.len() {
                 ptr::write_volatile(raw.add(i), 0);
@@ -299,13 +322,156 @@ fn run_consent_challenge(pamh: *const PamHandle) -> Result<(), &'static str> {
     }
 }
 
+/// Opens `/run/user/<caller_uid>/rootgate/pam.sock` without following symlinks at any component
+/// using `O_DIRECTORY | O_NOFOLLOW` dirfds and `O_PATH | O_NOFOLLOW` on the socket inode, then
+/// connects through `/proc/self/fd/<sock_fd>` to eliminate symlink/TOCTOU races.
+fn connect_pinned_agent_socket(caller_uid: libc::uid_t) -> Result<UnixStream, &'static str> {
+    let run_user_path =
+        CString::new(format!("/run/user/{caller_uid}")).map_err(|_| "invalid runtime path")?;
+    let run_user_fd = unsafe {
+        libc::open(
+            run_user_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if run_user_fd < 0 {
+        return Err("user runtime dir missing");
+    }
+    let run_user_fd = unsafe { OwnedFd::from_raw_fd(run_user_fd) };
+
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    if unsafe { libc::fstat(run_user_fd.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || st.st_uid != caller_uid
+        || (st.st_mode & 0o022) != 0
+    {
+        return Err("user runtime dir has unsafe ownership or mode");
+    }
+
+    let rg_fd = unsafe {
+        libc::openat(
+            run_user_fd.as_raw_fd(),
+            c"rootgate".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if rg_fd < 0 {
+        return Err("rootgate runtime dir missing");
+    }
+    let rg_fd = unsafe { OwnedFd::from_raw_fd(rg_fd) };
+
+    if unsafe { libc::fstat(rg_fd.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || st.st_uid != caller_uid
+        || (st.st_mode & 0o077) != 0
+    {
+        return Err("rootgate runtime dir must be 0700 owned by caller");
+    }
+
+    let sock_path_fd = unsafe {
+        libc::openat(
+            rg_fd.as_raw_fd(),
+            c"pam.sock".as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if sock_path_fd < 0 {
+        return Err("rootgate pam.sock not running");
+    }
+    let sock_path_fd = unsafe { OwnedFd::from_raw_fd(sock_path_fd) };
+
+    if unsafe { libc::fstat(sock_path_fd.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+        || st.st_uid != caller_uid
+    {
+        return Err("rootgate pam.sock is not a caller-owned unix socket");
+    }
+
+    let proc_fd_path = format!("/proc/self/fd/{}", sock_path_fd.as_raw_fd());
+    UnixStream::connect(&proc_fd_path).map_err(|_| "failed to connect to pinned pam.sock")
+}
+
+fn run_socket_consent(
+    pamh: *const PamHandle,
+    service: &str,
+    pam_user: &str,
+    cfg: &PamConfig,
+) -> Result<PamOutcome, &'static str> {
+    if !pam_rhost_is_empty(pamh) {
+        return Err("remote PAM_RHOST session not permitted for local GUI consent");
+    }
+    verify_local_graphical_session()?;
+
+    let caller_uid = unsafe { libc::getuid() };
+    let caller_name = verify_user_and_group(caller_uid, pam_user, &cfg.allowed_group)?;
+    let mut stream = connect_pinned_agent_socket(caller_uid)?;
+
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+
+    let peer = peer_creds_for_fd(stream.as_raw_fd()).ok_or("missing SO_PEERCRED on pam.sock")?;
+    if peer.uid != caller_uid {
+        return Err("pam.sock peer uid mismatch");
+    }
+
+    let pinned = verify_agent_process(peer.pid, caller_uid, cfg)?;
+
+    let mut nonce_raw = [0u8; 24];
+    fill_random(&mut nonce_raw)?;
+    let nonce_hex = encode_hex_lower(&nonce_raw);
+    volatile_zero_bytes(&mut nonce_raw);
+
+    let expected = SecretBuf::from_string(expected_response(&nonce_hex));
+    let cmdline = read_self_cmdline(service);
+    let safe_service = sanitize_single_line(service, 64);
+    let safe_user = sanitize_single_line(&caller_name, 64);
+
+    let payload = SecretBuf::from_string(format!(
+        "{SOCKET_PROTOCOL_HEADER}\nservice={safe_service}\nuser={safe_user}\ncommand={cmdline}\nnonce={nonce_hex}\n\n"
+    ));
+    drop(SecretBuf::from_string(nonce_hex));
+
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|_| "failed to write consent request to pam.sock")?;
+    drop(payload);
+
+    let mut reader = BufReader::new(stream.take(256));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|_| "failed to read consent response from pam.sock")?;
+    let line_guard = SecretBuf::from_string(line);
+    if n == 0 {
+        return Err("pam.sock closed without response");
+    }
+
+    let trimmed = std::str::from_utf8(line_guard.as_bytes())
+        .map_err(|_| "non-utf8 consent response")?
+        .trim_end_matches(&['\r', '\n'][..]);
+
+    if constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) {
+        pinned.reverify_post_challenge()?;
+        Ok(PamOutcome::Allow)
+    } else if trimmed == SOCKET_DENIED_RESPONSE {
+        Ok(PamOutcome::Deny)
+    } else {
+        Err("unexpected consent response from pam.sock")
+    }
+}
+
 fn authenticate_impl(
     pamh: *const PamHandle,
+    flags: c_int,
     argc: c_int,
     argv: *const *const c_char,
-) -> Result<(), &'static str> {
+) -> Result<PamOutcome, &'static str> {
     if pamh.is_null() {
         return Err("null pam handle");
+    }
+    if (flags & PAM_SILENT) != 0 {
+        return Err("PAM_SILENT set; skipping interactive GUI consent");
     }
     if argc < 0 || (argc > 0 && argv.is_null()) {
         return Err("invalid pam argv");
@@ -333,9 +499,9 @@ fn authenticate_impl(
     }
 
     let cfg = PamConfig::parse(arg_strings)?;
-    let log_err = |err: &'static str| -> Result<(), &'static str> {
+    let log_err = |err: &'static str| -> Result<PamOutcome, &'static str> {
         if cfg.debug {
-            eprintln!("pam_rootgate: rejected ({err})");
+            eprintln!("pam_rootgate: ignored ({err})");
         }
         Err(err)
     };
@@ -352,27 +518,41 @@ fn authenticate_impl(
         Ok(u) => u,
         Err(e) => return log_err(e),
     };
-    let caller = match identify_caller() {
-        Ok(c) => c,
-        Err(e) => return log_err(e),
-    };
-    let pinned = match verify_agent_process(caller.pid, caller.uid, &cfg) {
-        Ok(p) => p,
-        Err(e) => return log_err(e),
-    };
-    if let Err(e) = verify_user_and_group(caller.uid, &pam_user, &cfg.allowed_group) {
-        return log_err(e);
+
+    match cfg.mode {
+        AuthMode::Socket => match run_socket_consent(pamh, &service, &pam_user, &cfg) {
+            Ok(outcome) => {
+                if cfg.debug {
+                    eprintln!("pam_rootgate: socket outcome={outcome:?} for service '{service}'");
+                }
+                Ok(outcome)
+            }
+            Err(e) => log_err(e),
+        },
+        AuthMode::Conv => {
+            let caller = match identify_polkit_caller() {
+                Ok(c) => c,
+                Err(e) => return log_err(e),
+            };
+            let pinned = match verify_agent_process(caller.pid, caller.uid, &cfg) {
+                Ok(p) => p,
+                Err(e) => return log_err(e),
+            };
+            if let Err(e) = verify_user_and_group(caller.uid, &pam_user, &cfg.allowed_group) {
+                return log_err(e);
+            }
+            if let Err(e) = run_conv_consent_challenge(pamh) {
+                return log_err(e);
+            }
+            if let Err(e) = pinned.reverify_post_challenge() {
+                return log_err(e);
+            }
+            if cfg.debug {
+                eprintln!("pam_rootgate: consent verified for service '{service}'");
+            }
+            Ok(PamOutcome::Allow)
+        }
     }
-    if let Err(e) = run_consent_challenge(pamh) {
-        return log_err(e);
-    }
-    if let Err(e) = pinned.reverify_post_challenge() {
-        return log_err(e);
-    }
-    if cfg.debug {
-        eprintln!("pam_rootgate: consent verified for service '{service}'");
-    }
-    Ok(())
 }
 
 /// PAM authentication entrypoint (`auth`).
@@ -383,13 +563,14 @@ fn authenticate_impl(
 #[no_mangle]
 pub unsafe extern "C" fn pam_sm_authenticate(
     pamh: *mut PamHandle,
-    _flags: c_int,
+    flags: c_int,
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
-    let result = std::panic::catch_unwind(|| authenticate_impl(pamh, argc, argv));
+    let result = std::panic::catch_unwind(|| authenticate_impl(pamh, flags, argc, argv));
     match result {
-        Ok(Ok(())) => PAM_SUCCESS,
+        Ok(Ok(PamOutcome::Allow)) => PAM_SUCCESS,
+        Ok(Ok(PamOutcome::Deny)) => PAM_AUTH_ERR,
         Ok(Err(_)) | Err(_) => PAM_IGNORE,
     }
 }

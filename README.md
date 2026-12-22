@@ -63,6 +63,7 @@ Add `rootgate` to your NixOS flake inputs and enable the module:
           services.rootgate = {
             enable = true;
             passwordlessConsent = true;
+            sudoConsent = true;
             allowedGroup = "wheel";
             guardMs = 300;
             # themeFile = ./my-uac-theme.css; # optional; defaults to ~/.config/rootgate/theme.css

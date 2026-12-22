@@ -21,21 +21,34 @@ enum PolkitError {
     Cancelled(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthKind {
+    Polkit,
+    DirectPam { service: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthRequest {
+    pub kind: AuthKind,
     pub action_id: String,
     pub message: String,
-    pub icon_name: String,
     pub command: Option<String>,
     pub cookie: String,
     pub target_user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthDecision {
+    Approved,
+    UserDenied(String),
+    Aborted(String),
 }
 
 #[derive(Debug)]
 pub enum UiCommand {
     BeginAuth {
         request: AuthRequest,
-        completion: oneshot::Sender<Result<(), String>>,
+        completion: oneshot::Sender<AuthDecision>,
     },
     CancelAuth {
         cookie: String,
@@ -60,7 +73,7 @@ impl PolkitAgentIface {
         &self,
         action_id: String,
         message: String,
-        icon_name: String,
+        _icon_name: String,
         details: HashMap<String, String>,
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
@@ -70,9 +83,9 @@ impl PolkitAgentIface {
 
         let command = extract_command_summary(&details);
         let request = AuthRequest {
+            kind: AuthKind::Polkit,
             action_id,
             message,
-            icon_name,
             command,
             cookie: cookie.clone(),
             target_user,
@@ -108,8 +121,9 @@ impl PolkitAgentIface {
         let result = tokio::select! {
             res = completion_rx => {
                 match res {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(reason)) => Err(PolkitError::Cancelled(reason)),
+                    Ok(AuthDecision::Approved) => Ok(()),
+                    Ok(AuthDecision::UserDenied(reason)) => Err(PolkitError::Cancelled(reason)),
+                    Ok(AuthDecision::Aborted(reason)) => Err(PolkitError::Cancelled(reason)),
                     Err(_) => Err(PolkitError::Cancelled("authentication session dropped".into())),
                 }
             }

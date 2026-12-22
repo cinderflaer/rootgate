@@ -31,8 +31,19 @@ in
       default = true;
       description = ''
         Install pam_rootgate.so ahead of pam_unix in /etc/pam.d/polkit-1 so clicking
-        Allow in the rootgate Wayland overlay grants elevation without typing a password.
+        Allow in the rootgate Wayland overlay grants Polkit elevation without typing a password.
         If disabled (or if verification fails), PAM falls back to standard password auth.
+      '';
+    };
+
+    sudoConsent = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install pam_rootgate.so (socket mode) ahead of pam_unix in /etc/pam.d/sudo so running
+        `sudo` pops up the stylizable rootgate Allow/Deny overlay instead of asking for a password.
+        Automatically falls back to normal terminal password auth over SSH or TTY when rootgate-agent
+        is not running.
       '';
     };
 
@@ -82,9 +93,28 @@ in
       modulePath = "${cfg.package}/lib/security/pam_rootgate.so";
       args =
         [
+          "mode=conv"
           "agent_exe=${cfg.package}/libexec/rootgate-agent"
           "group=${cfg.allowedGroup}"
           "service=polkit-1"
+          "cgroup_suffix=/rootgate-agent.service"
+        ]
+        ++ lib.optional cfg.debug "debug";
+    };
+
+    security.pam.services.sudo.rules.auth.rootgate = lib.mkIf cfg.sudoConsent {
+      # Run directly before NixOS's default pam_unix rule (order 11700).
+      # Allow -> done, explicit Deny -> die (no fallback password prompt),
+      # unavailable/SSH/TTY -> ignore (clean fallback to pam_unix password auth).
+      order = 11500;
+      control = "[success=done auth_err=die default=ignore]";
+      modulePath = "${cfg.package}/lib/security/pam_rootgate.so";
+      args =
+        [
+          "mode=socket"
+          "agent_exe=${cfg.package}/libexec/rootgate-agent"
+          "group=${cfg.allowedGroup}"
+          "service=sudo"
           "cgroup_suffix=/rootgate-agent.service"
         ]
         ++ lib.optional cfg.debug "debug";

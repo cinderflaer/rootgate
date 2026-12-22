@@ -5,13 +5,56 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{compiler_fence, Ordering};
 
 pub const CONSENT_CHALLENGE_PREFIX: &str = "ROOTGATE_CONSENT_V1:";
 pub const CONSENT_RESPONSE_PREFIX: &str = "CONSENT_OK:";
+pub const SOCKET_PROTOCOL_HEADER: &str = "ROOTGATE_PAM_V1";
+pub const SOCKET_DENIED_RESPONSE: &str = "DENIED";
 
 const MAX_ENVIRON_BYTES: usize = 256 * 1024;
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 const MAX_CGROUP_BYTES: usize = 16 * 1024;
+const MAX_SESSION_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Polkit PAM conversation mode (`PAM_PROMPT_ECHO_OFF` over polkit-agent-helper).
+    Conv,
+    /// Direct root->agent Unix socket mode (`/run/user/<uid>/rootgate/pam.sock`, e.g. for `sudo`).
+    Socket,
+}
+
+/// RAII wrapper that volatile-zeroizes sensitive byte buffers on drop.
+pub struct SecretBuf(Vec<u8>);
+
+impl SecretBuf {
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        Self(v)
+    }
+
+    pub fn from_string(s: String) -> Self {
+        Self(s.into_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBuf {
+    fn drop(&mut self) {
+        volatile_zero_bytes(&mut self.0);
+    }
+}
+
+pub fn volatile_zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Environment variables that must never be non-empty in the trusted agent process.
 const FORBIDDEN_ENV_VARS: &[&[u8]] = &[
@@ -49,6 +92,7 @@ const TRUSTED_PATH_PREFIXES: &[&[u8]] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PamConfig {
+    pub mode: AuthMode,
     pub agent_exe: PathBuf,
     pub allowed_group: String,
     pub allowed_services: Vec<String>,
@@ -64,6 +108,7 @@ fn has_invalid_token_chars(s: &str) -> bool {
 
 impl PamConfig {
     pub fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Self, &'static str> {
+        let mut mode = AuthMode::Conv;
         let mut agent_exe: Option<PathBuf> = None;
         let mut allowed_group = "wheel".to_string();
         let mut allowed_services = vec!["polkit-1".to_string()];
@@ -77,6 +122,12 @@ impl PamConfig {
             }
             if arg == "debug" {
                 debug = true;
+            } else if let Some(val) = arg.strip_prefix("mode=") {
+                mode = match val {
+                    "conv" => AuthMode::Conv,
+                    "socket" => AuthMode::Socket,
+                    _ => return Err("mode must be 'conv' or 'socket'"),
+                };
             } else if let Some(val) = arg.strip_prefix("agent_exe=") {
                 if val.is_empty()
                     || !val.starts_with('/')
@@ -116,6 +167,7 @@ impl PamConfig {
 
         let agent_exe = agent_exe.ok_or("missing required agent_exe option")?;
         Ok(Self {
+            mode,
             agent_exe,
             allowed_group,
             allowed_services,
@@ -155,10 +207,10 @@ pub fn expected_response(nonce_hex: &str) -> String {
 }
 
 fn path_entry_is_trusted(entry: &[u8]) -> bool {
+    // Reject empty entries: in glibc ld.so an empty LD_LIBRARY_PATH entry searches CWD (`.`).
     if entry.is_empty() {
-        return true;
+        return false;
     }
-    // Reject path traversal components.
     if entry.split(|&b| b == b'/').any(|seg| seg == b"..") {
         return false;
     }
@@ -208,7 +260,6 @@ pub fn status_matches_uid_and_untraced(raw_status: &str, expected_uid: libc::uid
         if let Some(rest) = line.strip_prefix("TracerPid:") {
             tracer_ok = rest.trim() == "0";
         } else if let Some(rest) = line.strip_prefix("Uid:") {
-            // Format: Real Effective Saved Filesystem
             let mut cols = rest.split_whitespace();
             if let (Some(real), Some(eff)) = (cols.next(), cols.next()) {
                 let target = expected_uid.to_string();
@@ -222,7 +273,6 @@ pub fn status_matches_uid_and_untraced(raw_status: &str, expected_uid: libc::uid
 
 pub fn cgroup_matches_suffix(raw_cgroup: &str, required_suffix: &str) -> bool {
     for line in raw_cgroup.lines() {
-        // cgroup v2 line: "0::/user.slice/.../rootgate-agent.service"
         if let Some(path) = line.splitn(3, ':').nth(2) {
             if path.ends_with(required_suffix) {
                 return true;
@@ -230,6 +280,64 @@ pub fn cgroup_matches_suffix(raw_cgroup: &str, required_suffix: &str) -> bool {
         }
     }
     false
+}
+
+/// Validates systemd-logind session file contents (`/run/systemd/sessions/<id>`):
+/// must be a local (`REMOTE=0`), active (`ACTIVE=1` or `STATE=active`) graphical session
+/// (`TYPE=wayland` or `TYPE=x11`). Prevents SSH or background TTY `sudo` from popping the
+/// local desktop overlay.
+pub fn session_is_local_active_graphical(raw_session: &str) -> bool {
+    let mut remote_ok = false;
+    let mut active_ok = false;
+    let mut graphical_ok = false;
+
+    for line in raw_session.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("REMOTE=") {
+            remote_ok = v == "0" || v == "no";
+        } else if let Some(v) = trimmed.strip_prefix("ACTIVE=") {
+            if v == "1" || v == "yes" {
+                active_ok = true;
+            }
+        } else if let Some(v) = trimmed.strip_prefix("STATE=") {
+            if v == "active" {
+                active_ok = true;
+            }
+        } else if let Some(v) = trimmed.strip_prefix("TYPE=") {
+            graphical_ok = v == "wayland" || v == "x11";
+        }
+    }
+
+    remote_ok && active_ok && graphical_ok
+}
+
+pub fn verify_local_graphical_session() -> Result<(), &'static str> {
+    let mut sid_raw = String::new();
+    fs::File::open("/proc/self/sessionid")
+        .map_err(|_| "cannot open /proc/self/sessionid")?
+        .take(64)
+        .read_to_string(&mut sid_raw)
+        .map_err(|_| "cannot read /proc/self/sessionid")?;
+
+    let sid = sid_raw.trim();
+    // 4294967295 (u32::MAX) means unset audit session ID.
+    if sid.is_empty() || sid == "4294967295" || !sid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("no active login session id");
+    }
+
+    let path = PathBuf::from(format!("/run/systemd/sessions/{sid}"));
+    let mut session_buf = String::new();
+    fs::File::open(&path)
+        .map_err(|_| "cannot open systemd session metadata")?
+        .take(MAX_SESSION_BYTES as u64)
+        .read_to_string(&mut session_buf)
+        .map_err(|_| "cannot read systemd session metadata")?;
+
+    if session_is_local_active_graphical(&session_buf) {
+        Ok(())
+    } else {
+        Err("caller session is not a local active graphical session")
+    }
 }
 
 pub fn verify_binary_metadata(meta: &fs::Metadata) -> Result<(), &'static str> {
@@ -388,6 +496,53 @@ pub fn verify_agent_process(
     Ok(pinned)
 }
 
+pub fn sanitize_single_line(input: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_len));
+    let mut truncated = false;
+    for ch in input.chars() {
+        let replacement = if ch.is_control() { ' ' } else { ch };
+        if out.len() + replacement.len_utf8() > max_len {
+            truncated = true;
+            break;
+        }
+        out.push(replacement);
+    }
+    let trimmed = out.trim().to_string();
+    if truncated {
+        format!("{trimmed} [truncated]")
+    } else {
+        trimmed
+    }
+}
+
+/// Formats `/proc/self/cmdline` safely by discarding untrusted caller-controlled `argv[0]`
+/// (preventing `argv[0]` padding spoofing) and prefixing with the verified PAM service name.
+pub fn format_cmdline_args(service: &str, raw_cmdline: &[u8]) -> String {
+    let args: Vec<String> = raw_cmdline
+        .split(|&b| b == 0)
+        .skip(1) // discard untrusted argv[0]
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let combined = if args.is_empty() {
+        service.to_string()
+    } else {
+        format!("{service} {}", args.join(" "))
+    };
+    sanitize_single_line(&combined, 512)
+}
+
+pub fn read_self_cmdline(service: &str) -> String {
+    let Ok(file) = fs::File::open("/proc/self/cmdline") else {
+        return sanitize_single_line(service, 64);
+    };
+    let mut raw = Vec::new();
+    if file.take(4096).read_to_end(&mut raw).is_err() {
+        return sanitize_single_line(service, 64);
+    }
+    format_cmdline_args(service, &raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +550,7 @@ mod tests {
     #[test]
     fn parses_valid_config() {
         let cfg = PamConfig::parse([
+            "mode=socket",
             "agent_exe=/run/current-system/sw/bin/rootgate-agent",
             "group=wheel",
             "service=polkit-1,sudo",
@@ -403,6 +559,7 @@ mod tests {
         ])
         .unwrap();
 
+        assert_eq!(cfg.mode, AuthMode::Socket);
         assert_eq!(
             cfg.agent_exe,
             PathBuf::from("/run/current-system/sw/bin/rootgate-agent")
@@ -424,6 +581,7 @@ mod tests {
         assert!(PamConfig::parse(["agent_exe=relative/path"]).is_err());
         assert!(PamConfig::parse(["agent_exe=/bin/foo", "group=wheel bad"]).is_err());
         assert!(PamConfig::parse(["agent_exe=/bin/foo", "cgroup_suffix=relative"]).is_err());
+        assert!(PamConfig::parse(["agent_exe=/bin/foo", "mode=invalid"]).is_err());
         assert!(PamConfig::parse(["agent_exe=/bin/foo", "unknown=1"]).is_err());
     }
 
@@ -435,9 +593,14 @@ mod tests {
     }
 
     #[test]
-    fn environ_checker_enforces_trusted_paths_and_blocks_injection() {
+    fn environ_checker_enforces_trusted_paths_and_blocks_cwd_and_injection() {
         let clean = b"PATH=/usr/bin\0GDK_BACKEND=wayland\0LD_LIBRARY_PATH=/run/opengl-driver/lib:/nix/store/abc-lib/lib\0LD_PRELOAD=\0";
         assert!(environ_is_clean(clean));
+
+        // Empty entry in LD_LIBRARY_PATH triggers CWD lookup in glibc ld.so and must be rejected.
+        assert!(!environ_is_clean(b"LD_LIBRARY_PATH=:/nix/store/abc/lib\0"));
+        assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/nix/store/abc/lib:\0"));
+        assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/nix/store/a::/nix/store/b\0"));
 
         assert!(!environ_is_clean(b"LD_PRELOAD=/tmp/evil.so\0"));
         assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/tmp/evil\0"));
@@ -449,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn status_and_cgroup_checks() {
+    fn status_cgroup_and_session_checks() {
         let ok_status = "Name:\trootgate-agent\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n";
         assert!(status_matches_uid_and_untraced(ok_status, 1000));
         assert!(!status_matches_uid_and_untraced(ok_status, 1001));
@@ -460,5 +623,27 @@ mod tests {
         let cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/rootgate-agent.service\n";
         assert!(cgroup_matches_suffix(cg, "/rootgate-agent.service"));
         assert!(!cgroup_matches_suffix(cg, "/other.service"));
+
+        let wayland_session = "ACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=wayland\nCLASS=user\n";
+        assert!(session_is_local_active_graphical(wayland_session));
+
+        let ssh_session = "ACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n";
+        assert!(!session_is_local_active_graphical(ssh_session));
+
+        let vt_tty = "ACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=tty\nCLASS=user\n";
+        assert!(!session_is_local_active_graphical(vt_tty));
+    }
+
+    #[test]
+    fn cmdline_formatting_ignores_spoofed_argv0_and_marks_truncation() {
+        let mut spoofed = vec![b'A'; 600];
+        spoofed.push(0);
+        spoofed.extend_from_slice(b"sh\0-c\0id\0");
+        assert_eq!(format_cmdline_args("sudo", &spoofed), "sudo sh -c id");
+
+        let mut huge = b"sudo\0".to_vec();
+        huge.extend_from_slice(&vec![b'x'; 700]);
+        let formatted = format_cmdline_args("sudo", &huge);
+        assert!(formatted.ends_with(" [truncated]"));
     }
 }

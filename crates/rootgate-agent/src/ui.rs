@@ -11,16 +11,16 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
-    EventControllerKey, Image, Label, Orientation, PasswordEntry, PolicyType, ScrolledWindow,
-    Separator,
+    EventControllerKey, Label, Orientation, PasswordEntry, PolicyType, ScrolledWindow, Separator,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use tokio::sync::oneshot;
 
 use crate::helper::{run_helper_session, zeroize_string, CancelHandle, HelperOutcome};
-use crate::polkit::{AuthRequest, UiCommand};
+use crate::polkit::{AuthDecision, AuthKind, AuthRequest, UiCommand};
 
 const BUNDLED_DEFAULT_CSS: &str = include_str!("../../../themes/default.css");
+const MAX_QUEUED_REQUESTS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct UiConfig {
@@ -41,7 +41,7 @@ enum WorkerToUi {
     Done(Result<HelperOutcome, String>),
 }
 
-type AuthCompletion = oneshot::Sender<Result<(), String>>;
+type AuthCompletion = oneshot::Sender<AuthDecision>;
 type PromptReplySlot = Rc<RefCell<Option<mpsc::Sender<Option<String>>>>>;
 type CancelSlot = Rc<RefCell<Option<CancelHandle>>>;
 
@@ -59,7 +59,7 @@ struct ActivePrompt {
 }
 
 impl ActivePrompt {
-    fn close_all(&mut self, result: Result<(), String>) {
+    fn close_all(&mut self, decision: AuthDecision) {
         if let Some(cancel) = self.active_cancel.borrow_mut().take() {
             cancel.cancel();
         }
@@ -67,10 +67,11 @@ impl ActivePrompt {
             let _ = tx.send(None);
         }
         for win in self.windows.drain(..) {
-            win.close();
+            win.set_visible(false);
+            win.destroy();
         }
         if let Some(completion) = self.completion.take() {
-            let _ = completion.send(result);
+            let _ = completion.send(decision);
         }
     }
 }
@@ -118,10 +119,17 @@ impl PromptController {
                 completion,
             } => {
                 if self.active.borrow().is_some() {
-                    self.queue.borrow_mut().push_back(QueuedAuth {
-                        request,
-                        completion,
-                    });
+                    let mut q = self.queue.borrow_mut();
+                    if q.len() >= MAX_QUEUED_REQUESTS {
+                        let _ = completion.send(AuthDecision::Aborted(
+                            "Too many pending elevation requests".to_string(),
+                        ));
+                    } else {
+                        q.push_back(QueuedAuth {
+                            request,
+                            completion,
+                        });
+                    }
                 } else {
                     self.present_request(request, completion, false, false);
                 }
@@ -136,7 +144,9 @@ impl PromptController {
                 if matches_active {
                     let active = self.active.borrow_mut().take();
                     if let Some(mut active) = active {
-                        active.close_all(Err("Authentication cancelled by authority".to_string()));
+                        active.close_all(AuthDecision::Aborted(
+                            "Authentication cancelled by authority".to_string(),
+                        ));
                     }
                     self.present_next_queued();
                 } else {
@@ -148,11 +158,13 @@ impl PromptController {
                 self.exit_code.set(exit_code);
                 let active = self.active.borrow_mut().take();
                 if let Some(mut active) = active {
-                    active.close_all(Err("Agent shutting down".to_string()));
+                    active.close_all(AuthDecision::Aborted("Agent shutting down".to_string()));
                 }
                 let queued: Vec<_> = self.queue.borrow_mut().drain(..).collect();
                 for item in queued {
-                    let _ = item.completion.send(Err("Agent shutting down".to_string()));
+                    let _ = item
+                        .completion
+                        .send(AuthDecision::Aborted("Agent shutting down".to_string()));
                 }
                 self.app.quit();
             }
@@ -161,10 +173,12 @@ impl PromptController {
 
     pub fn show_demo(self: &Rc<Self>, password_mode: bool) {
         let request = AuthRequest {
-            action_id: "org.freedesktop.policykit.exec".to_string(),
-            message: "Authentication is needed to run `/run/current-system/sw/bin/gparted` as the super user".to_string(),
-            icon_name: "dialog-password-symbolic".to_string(),
-            command: Some("/run/current-system/sw/bin/gparted /dev/nvme0n1".to_string()),
+            kind: AuthKind::DirectPam {
+                service: "sudo".to_string(),
+            },
+            action_id: "pam.sudo".to_string(),
+            message: "A terminal command requested administrator privileges.".to_string(),
+            command: Some("sudo gparted /dev/nvme0n1".to_string()),
             cookie: "demo-cookie".to_string(),
             target_user: std::env::var("USER").unwrap_or_else(|_| "root".to_string()),
         };
@@ -183,7 +197,7 @@ impl PromptController {
         }
     }
 
-    fn finish_active(self: &Rc<Self>, cookie: &str, result: Result<(), String>, demo: bool) {
+    fn finish_active(self: &Rc<Self>, cookie: &str, decision: AuthDecision, demo: bool) {
         let is_same = self
             .active
             .borrow()
@@ -195,7 +209,7 @@ impl PromptController {
         }
         let active = self.active.borrow_mut().take();
         if let Some(mut active) = active {
-            active.close_all(result);
+            active.close_all(decision);
         }
         if demo {
             self.app.quit();
@@ -269,55 +283,62 @@ impl PromptController {
         root_center.set_hexpand(true);
         root_center.set_vexpand(true);
 
-        let card = GtkBox::new(Orientation::Vertical, 16);
+        let card = GtkBox::new(Orientation::Vertical, 14);
         card.add_css_class("rootgate-card");
 
-        // Header: icon badge + title stack
-        let header = GtkBox::new(Orientation::Vertical, 10);
+        // Header: sharp vertical terracotta accent + clean typography
+        let header = GtkBox::new(Orientation::Vertical, 8);
         header.add_css_class("rootgate-header");
 
-        let header_top = GtkBox::new(Orientation::Horizontal, 14);
+        let header_top = GtkBox::new(Orientation::Horizontal, 12);
         header_top.set_valign(Align::Center);
 
-        let icon_name = if request.icon_name.trim().is_empty() {
-            "security-high-symbolic"
-        } else {
-            request.icon_name.trim()
-        };
-        let icon_wrap = GtkBox::new(Orientation::Horizontal, 0);
-        icon_wrap.add_css_class("rootgate-icon-wrap");
-        icon_wrap.set_valign(Align::Center);
-        let icon = Image::from_icon_name(icon_name);
-        icon.add_css_class("rootgate-icon");
-        icon.set_pixel_size(22);
-        icon_wrap.append(&icon);
-        header_top.append(&icon_wrap);
+        let accent_bar = GtkBox::new(Orientation::Vertical, 0);
+        accent_bar.add_css_class("rootgate-accent-bar");
+        accent_bar.set_vexpand(true);
+        header_top.append(&accent_bar);
 
-        let title_col = GtkBox::new(Orientation::Vertical, 3);
+        let title_col = GtkBox::new(Orientation::Vertical, 2);
         title_col.set_valign(Align::Center);
         title_col.set_hexpand(true);
 
-        let badge = Label::new(Some("ROOT ELEVATION"));
+        let (badge_text, headline_text) = match &request.kind {
+            AuthKind::DirectPam { service } if service == "sudo" => (
+                "SUDO ELEVATION".to_string(),
+                "Allow this command to run as root?",
+            ),
+            AuthKind::DirectPam { service } => (
+                format!("{} ELEVATION", service.to_ascii_uppercase()),
+                "Allow this action with administrator rights?",
+            ),
+            AuthKind::Polkit => (
+                "ROOT ELEVATION".to_string(),
+                "Allow this app to run with root rights?",
+            ),
+        };
+
+        let badge = Label::new(Some(&badge_text));
         badge.add_css_class("rootgate-badge");
         badge.set_halign(Align::Start);
 
-        let title = Label::new(Some("Allow this app to run with root rights?"));
+        let title = Label::new(Some(headline_text));
         title.add_css_class("rootgate-title");
         title.set_halign(Align::Start);
         title.set_wrap(true);
-        title.set_max_width_chars(46);
+        title.set_max_width_chars(48);
         title.set_xalign(0.0);
 
         title_col.append(&badge);
         title_col.append(&title);
         header_top.append(&title_col);
 
-        let message_lbl = Label::new(Some(&request.message));
+        let cleaned_msg = request.message.replace('`', "");
+        let message_lbl = Label::new(Some(&cleaned_msg));
         message_lbl.add_css_class("rootgate-message");
         message_lbl.set_halign(Align::Start);
         message_lbl.set_wrap(true);
-        message_lbl.set_max_width_chars(56);
-        message_lbl.set_lines(4);
+        message_lbl.set_max_width_chars(62);
+        message_lbl.set_lines(3);
         message_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         message_lbl.set_xalign(0.0);
 
@@ -326,13 +347,20 @@ impl PromptController {
         card.append(&header);
 
         // Details box inside bounded ScrolledWindow so long commands cannot push buttons off-screen.
-        let details_box = GtkBox::new(Orientation::Vertical, 6);
+        let details_box = GtkBox::new(Orientation::Vertical, 4);
         details_box.add_css_class("rootgate-details");
 
         if let Some(cmd) = &request.command {
             details_box.append(&meta_row("Command", cmd, true));
         }
-        details_box.append(&meta_row("Action", &request.action_id, false));
+        match &request.kind {
+            AuthKind::DirectPam { service } => {
+                details_box.append(&meta_row("Service", service, false));
+            }
+            AuthKind::Polkit => {
+                details_box.append(&meta_row("Action", &request.action_id, false));
+            }
+        }
         details_box.append(&meta_row("User", &request.target_user, false));
 
         let details_scroll = ScrolledWindow::builder()
@@ -422,8 +450,12 @@ impl PromptController {
             let this = self.clone();
             let cookie = request.cookie.clone();
             win.connect_close_request(move |_| {
-                this.finish_active(&cookie, Err("Denied by user".to_string()), demo);
-                glib::Propagation::Proceed
+                this.finish_active(
+                    &cookie,
+                    AuthDecision::UserDenied("Denied by user".to_string()),
+                    demo,
+                );
+                glib::Propagation::Stop
             });
         }
 
@@ -456,7 +488,11 @@ impl PromptController {
             let cookie = request.cookie.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, _| {
                 if key == gdk::Key::Escape {
-                    this.finish_active(&cookie, Err("Denied by user".to_string()), demo);
+                    this.finish_active(
+                        &cookie,
+                        AuthDecision::UserDenied("Denied by user".to_string()),
+                        demo,
+                    );
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -469,7 +505,11 @@ impl PromptController {
             let this = self.clone();
             let cookie = request.cookie.clone();
             deny_btn.connect_clicked(move |_| {
-                this.finish_active(&cookie, Err("Denied by user".to_string()), demo);
+                this.finish_active(
+                    &cookie,
+                    AuthDecision::UserDenied("Denied by user".to_string()),
+                    demo,
+                );
             });
         }
 
@@ -534,14 +574,12 @@ impl PromptController {
                 }
 
                 if demo {
-                    status_label.remove_css_class("rootgate-error");
-                    status_label.set_text("Demo approved.");
-                    status_label.set_visible(true);
-                    let this_c = this.clone();
-                    let cookie = req.cookie.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(250), move || {
-                        this_c.finish_active(&cookie, Ok(()), true);
-                    });
+                    this.finish_active(&req.cookie, AuthDecision::Approved, true);
+                    return;
+                }
+
+                if matches!(req.kind, AuthKind::DirectPam { .. }) {
+                    this.finish_active(&req.cookie, AuthDecision::Approved, false);
                     return;
                 }
 
@@ -640,7 +678,11 @@ impl PromptController {
                                 *pending_reply_c.borrow_mut() = None;
                                 match outcome {
                                     Ok(HelperOutcome::Success) => {
-                                        this_c.finish_active(&cookie, Ok(()), false);
+                                        this_c.finish_active(
+                                            &cookie,
+                                            AuthDecision::Approved,
+                                            false,
+                                        );
                                         break;
                                     }
                                     Ok(HelperOutcome::Cancelled) => {

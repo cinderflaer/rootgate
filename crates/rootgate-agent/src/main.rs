@@ -1,4 +1,5 @@
 mod helper;
+mod pam_sock;
 mod polkit;
 mod ui;
 
@@ -11,6 +12,7 @@ use gtk4::prelude::*;
 use gtk4::Application;
 use tokio::sync::oneshot;
 
+use crate::pam_sock::run_pam_socket_server;
 use crate::polkit::{run_polkit_service, UiCommand};
 use crate::ui::{PromptController, UiConfig};
 
@@ -161,7 +163,7 @@ fn main() {
         std::process::exit(exit.into());
     }
 
-    let (ui_tx, ui_rx) = async_channel::unbounded::<UiCommand>();
+    let (ui_tx, ui_rx) = async_channel::bounded::<UiCommand>(32);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let shutdown_slot = std::sync::Mutex::new(Some(shutdown_tx));
 
@@ -173,10 +175,17 @@ fn main() {
             .expect("failed to build Tokio runtime");
 
         rt.block_on(async move {
-            let (svc_shutdown_tx, svc_shutdown_rx) = oneshot::channel::<()>();
-            let ui_tx_svc = ui_tx.clone();
-            let mut svc_task = tokio::spawn(async move {
-                run_polkit_service(ui_tx_svc, svc_shutdown_rx).await
+            let (polkit_shutdown_tx, polkit_shutdown_rx) = oneshot::channel::<()>();
+            let (sock_shutdown_tx, sock_shutdown_rx) = oneshot::channel::<()>();
+
+            let ui_tx_polkit = ui_tx.clone();
+            let mut polkit_task = tokio::spawn(async move {
+                run_polkit_service(ui_tx_polkit, polkit_shutdown_rx).await
+            });
+
+            let ui_tx_sock = ui_tx.clone();
+            let mut sock_task = tokio::spawn(async move {
+                run_pam_socket_server(ui_tx_sock, sock_shutdown_rx).await
             });
 
             let mut sigterm =
@@ -194,7 +203,9 @@ fn main() {
             };
 
             let code = tokio::select! {
-                res = &mut svc_task => {
+                res = &mut polkit_task => {
+                    let _ = sock_shutdown_tx.send(());
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut sock_task).await;
                     match res {
                         Ok(Ok(())) => 0,
                         Ok(Err(err)) => {
@@ -207,14 +218,33 @@ fn main() {
                         }
                     }
                 }
+                res = &mut sock_task => {
+                    let _ = polkit_shutdown_tx.send(());
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut polkit_task).await;
+                    match res {
+                        Ok(Ok(())) => 0,
+                        Ok(Err(err)) => {
+                            eprintln!("rootgate-agent: {err}");
+                            1
+                        }
+                        Err(join_err) => {
+                            eprintln!("rootgate-agent: pam socket task failed: {join_err}");
+                            1
+                        }
+                    }
+                }
                 _ = wait_signal => {
-                    let _ = svc_shutdown_tx.send(());
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut svc_task).await;
+                    let _ = polkit_shutdown_tx.send(());
+                    let _ = sock_shutdown_tx.send(());
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut polkit_task).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut sock_task).await;
                     0
                 }
                 _ = shutdown_rx => {
-                    let _ = svc_shutdown_tx.send(());
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut svc_task).await;
+                    let _ = polkit_shutdown_tx.send(());
+                    let _ = sock_shutdown_tx.send(());
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut polkit_task).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut sock_task).await;
                     0
                 }
             };
