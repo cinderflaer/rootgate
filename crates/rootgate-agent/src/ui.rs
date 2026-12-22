@@ -1,9 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::gdk;
 use gtk4::gio::prelude::ListModelExt;
@@ -21,6 +21,9 @@ use crate::polkit::{AuthDecision, AuthKind, AuthRequest, UiCommand};
 
 const BUNDLED_DEFAULT_CSS: &str = include_str!("../../../themes/default.css");
 const MAX_QUEUED_REQUESTS: usize = 16;
+/// Short post-Allow window to absorb parallel `sudo` processes that already passed
+/// sudo's timestamp check before the winning process wrote `/run/sudo/ts/<user>`.
+const DIRECT_PAM_BURST_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub struct UiConfig {
@@ -135,6 +138,7 @@ pub struct PromptController {
     next_prompt_id: Cell<u64>,
     active: RefCell<Option<ActivePrompt>>,
     queue: RefCell<VecDeque<QueuedAuth>>,
+    recent_pam_approvals: RefCell<HashMap<(String, String), Instant>>,
     exit_code: Rc<Cell<i32>>,
 }
 
@@ -155,6 +159,7 @@ impl PromptController {
             next_prompt_id: Cell::new(1),
             active: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
+            recent_pam_approvals: RefCell::new(HashMap::new()),
             exit_code,
         });
         controller.reload_theme();
@@ -203,6 +208,19 @@ impl PromptController {
                             active.update_stack_labels();
                             // Re-arm anti-bait-and-switch guard whenever a new command joins.
                             active.arm_guard(self.config.guard_ms);
+                            return;
+                        }
+                    } else {
+                        // Absorb in-flight parallel sudo calls that raced past sudo's timestamp
+                        // check milliseconds before the previous Allow wrote `/run/sudo/ts/<user>`.
+                        let key = (service.clone(), request.target_user.clone());
+                        let within_grace = self
+                            .recent_pam_approvals
+                            .borrow()
+                            .get(&key)
+                            .is_some_and(|t| t.elapsed() <= DIRECT_PAM_BURST_GRACE);
+                        if within_grace {
+                            let _ = completion.send(AuthDecision::Approved);
                             return;
                         }
                     }
@@ -320,6 +338,16 @@ impl PromptController {
         }
         let active = self.active.borrow_mut().take();
         if let Some(mut active) = active {
+            if !demo {
+                if let Some(key) = active.stack_key.clone() {
+                    let mut map = self.recent_pam_approvals.borrow_mut();
+                    if matches!(decision, AuthDecision::Approved) {
+                        map.insert(key, Instant::now());
+                    } else {
+                        map.remove(&key);
+                    }
+                }
+            }
             active.close_all(decision);
         }
         if demo {
