@@ -62,6 +62,13 @@
               makeWrapper "$out/libexec/rootgate-agent" "$out/bin/rootgate-agent" \
                 "''${gappsWrapperArgs[@]}"
             '';
+
+            meta = with pkgs.lib; {
+              description = "Stylizable Windows-UAC-style Polkit elevation agent for Linux/Wayland";
+              license = licenses.mit;
+              platforms = platforms.linux;
+              mainProgram = "rootgate-agent";
+            };
           };
         in
         {
