@@ -47,6 +47,22 @@ in
       '';
     };
 
+    sudoGlobalTimestamp = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Configure sudo with `Defaults timestamp_type=global` so approving one sudo command
+        covers subsequent sudo commands across terminals/subshells for `sudoTimestampTimeout`
+        minutes (`sudo -k` still clears it immediately).
+      '';
+    };
+
+    sudoTimestampTimeout = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 5;
+      description = "Minutes that an approved sudo timestamp remains valid when sudoGlobalTimestamp is enabled.";
+    };
+
     allowedGroup = lib.mkOption {
       type = lib.types.strMatching "^[a-zA-Z0-9._-]+$";
       default = "wheel";
@@ -119,6 +135,12 @@ in
         ]
         ++ lib.optional cfg.debug "debug";
     };
+
+    security.sudo.extraConfig = lib.mkIf (cfg.sudoConsent && cfg.sudoGlobalTimestamp) (
+      lib.mkAfter ''
+        Defaults timestamp_type=global, timestamp_timeout=${toString cfg.sudoTimestampTimeout}
+      ''
+    );
 
     systemd.user.services.rootgate-agent = {
       description = "rootgate stylizable Polkit UAC authentication agent";

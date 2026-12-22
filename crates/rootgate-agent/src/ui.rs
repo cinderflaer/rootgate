@@ -50,15 +50,65 @@ struct QueuedAuth {
     completion: AuthCompletion,
 }
 
-struct ActivePrompt {
+struct StackedEntry {
     cookie: String,
-    windows: Vec<ApplicationWindow>,
     completion: Option<AuthCompletion>,
+    cmd_row: Option<GtkBox>,
+}
+
+struct ActivePrompt {
+    prompt_id: u64,
+    /// `(service, target_user)` when this overlay supports live stacking of concurrent DirectPam requests.
+    stack_key: Option<(String, String)>,
+    stacked: Vec<StackedEntry>,
+    windows: Vec<ApplicationWindow>,
+    badge_label: Label,
+    commands_box: GtkBox,
+    allow_btn: Button,
+    deny_btn: Button,
+    guard_gen: Rc<Cell<u64>>,
     pending_prompt_reply: PromptReplySlot,
     active_cancel: CancelSlot,
 }
 
 impl ActivePrompt {
+    fn update_stack_labels(&self) {
+        let count = self.stacked.len();
+        if let Some((service, _)) = &self.stack_key {
+            let base = if service == "sudo" {
+                "SUDO ELEVATION".to_string()
+            } else {
+                format!("{} ELEVATION", service.to_ascii_uppercase())
+            };
+            if count > 1 {
+                self.badge_label.set_text(&format!("{base} · {count} REQUESTS"));
+                self.allow_btn.set_label(&format!("Allow All ({count})"));
+                self.deny_btn.set_label("Deny All");
+            } else {
+                self.badge_label.set_text(&base);
+                self.allow_btn.set_label("Allow");
+                self.deny_btn.set_label("Deny");
+            }
+        }
+    }
+
+    fn arm_guard(&self, guard_ms: u64) {
+        if guard_ms == 0 {
+            return;
+        }
+        let next_gen = self.guard_gen.get().wrapping_add(1);
+        self.guard_gen.set(next_gen);
+        self.allow_btn.set_sensitive(false);
+
+        let allow_ref = self.allow_btn.clone();
+        let gen_ref = self.guard_gen.clone();
+        glib::timeout_add_local_once(Duration::from_millis(guard_ms), move || {
+            if gen_ref.get() == next_gen {
+                allow_ref.set_sensitive(true);
+            }
+        });
+    }
+
     fn close_all(&mut self, decision: AuthDecision) {
         if let Some(cancel) = self.active_cancel.borrow_mut().take() {
             cancel.cancel();
@@ -70,8 +120,10 @@ impl ActivePrompt {
             win.set_visible(false);
             win.destroy();
         }
-        if let Some(completion) = self.completion.take() {
-            let _ = completion.send(decision);
+        for mut entry in self.stacked.drain(..) {
+            if let Some(completion) = entry.completion.take() {
+                let _ = completion.send(decision.clone());
+            }
         }
     }
 }
@@ -80,6 +132,7 @@ pub struct PromptController {
     app: Application,
     config: UiConfig,
     css_provider: CssProvider,
+    next_prompt_id: Cell<u64>,
     active: RefCell<Option<ActivePrompt>>,
     queue: RefCell<VecDeque<QueuedAuth>>,
     exit_code: Rc<Cell<i32>>,
@@ -99,6 +152,7 @@ impl PromptController {
             app,
             config,
             css_provider,
+            next_prompt_id: Cell::new(1),
             active: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
             exit_code,
@@ -118,6 +172,42 @@ impl PromptController {
                 request,
                 completion,
             } => {
+                // If an active DirectPam (e.g. sudo) overlay is open for the same service + user,
+                // stack the incoming command live onto the same card so 1 click approves all.
+                if let AuthKind::DirectPam { ref service } = request.kind {
+                    let mut active_borrow = self.active.borrow_mut();
+                    if let Some(active) = active_borrow.as_mut() {
+                        if active
+                            .stack_key
+                            .as_ref()
+                            .is_some_and(|(s, u)| s == service && u == &request.target_user)
+                        {
+                            if active.stacked.len() >= MAX_QUEUED_REQUESTS {
+                                let _ = completion.send(AuthDecision::Aborted(
+                                    "Too many stacked elevation requests".to_string(),
+                                ));
+                                return;
+                            }
+                            let cmd_text = request
+                                .command
+                                .as_deref()
+                                .unwrap_or(service.as_str());
+                            let idx = active.stacked.len() + 1;
+                            let row = meta_row(&format!("#{idx}"), cmd_text, true);
+                            active.commands_box.append(&row);
+                            active.stacked.push(StackedEntry {
+                                cookie: request.cookie.clone(),
+                                completion: Some(completion),
+                                cmd_row: Some(row),
+                            });
+                            active.update_stack_labels();
+                            // Re-arm anti-bait-and-switch guard whenever a new command joins.
+                            active.arm_guard(self.config.guard_ms);
+                            return;
+                        }
+                    }
+                }
+
                 if self.active.borrow().is_some() {
                     let mut q = self.queue.borrow_mut();
                     if q.len() >= MAX_QUEUED_REQUESTS {
@@ -135,17 +225,33 @@ impl PromptController {
                 }
             }
             UiCommand::CancelAuth { cookie } => {
-                let matches_active = self
-                    .active
-                    .borrow()
-                    .as_ref()
-                    .map(|a| a.cookie == cookie)
-                    .unwrap_or(false);
-                if matches_active {
+                let mut should_close_active = false;
+                {
+                    let mut active_borrow = self.active.borrow_mut();
+                    if let Some(active) = active_borrow.as_mut() {
+                        if let Some(pos) = active.stacked.iter().position(|e| e.cookie == cookie) {
+                            let mut removed = active.stacked.remove(pos);
+                            if let Some(row) = removed.cmd_row.take() {
+                                active.commands_box.remove(&row);
+                            }
+                            if let Some(tx) = removed.completion.take() {
+                                let _ = tx.send(AuthDecision::Aborted(
+                                    "Authentication cancelled".to_string(),
+                                ));
+                            }
+                            if active.stacked.is_empty() {
+                                should_close_active = true;
+                            } else {
+                                active.update_stack_labels();
+                            }
+                        }
+                    }
+                }
+                if should_close_active {
                     let active = self.active.borrow_mut().take();
                     if let Some(mut active) = active {
                         active.close_all(AuthDecision::Aborted(
-                            "Authentication cancelled by authority".to_string(),
+                            "Authentication cancelled".to_string(),
                         ));
                     }
                     self.present_next_queued();
@@ -197,12 +303,17 @@ impl PromptController {
         }
     }
 
-    fn finish_active(self: &Rc<Self>, cookie: &str, decision: AuthDecision, demo: bool) {
+    fn finish_active_by_id(
+        self: &Rc<Self>,
+        prompt_id: u64,
+        decision: AuthDecision,
+        demo: bool,
+    ) {
         let is_same = self
             .active
             .borrow()
             .as_ref()
-            .map(|a| a.cookie == cookie)
+            .map(|a| a.prompt_id == prompt_id)
             .unwrap_or(false);
         if !is_same {
             return;
@@ -228,12 +339,15 @@ impl PromptController {
         // Hot-reload theme CSS on every prompt so style edits apply instantly.
         self.reload_theme();
 
+        let prompt_id = self.next_prompt_id.get();
+        self.next_prompt_id.set(prompt_id.wrapping_add(1));
+
         let use_layer_shell = gtk4_layer_shell::is_supported();
         let mut windows = Vec::new();
 
         // Build primary overlay window with the UAC card.
-        // IMPORTANT: resizable(true) is required so GTK4 stretches anchored layer-shell
-        // surfaces to full monitor dimensions instead of pinning a tiny box at (0, 0).
+        // resizable(true) is required so GTK4 stretches anchored layer-shell surfaces
+        // across full monitor dimensions instead of pinning a tiny box at (0, 0).
         let main_win = ApplicationWindow::builder()
             .application(&self.app)
             .title("rootgate")
@@ -251,7 +365,6 @@ impl PromptController {
             .unwrap_or_default();
 
         if use_layer_shell {
-            // Dim every connected monitor edge-to-edge (Secure Desktop style).
             for monitor in &monitors {
                 let dim_win = ApplicationWindow::builder()
                     .application(&self.app)
@@ -268,8 +381,6 @@ impl PromptController {
                 windows.push(dim_win);
             }
 
-            // Full-screen transparent interactive layer on the focused monitor (set_monitor(None))
-            // so root_center positions the UAC card dead-center without double-dimming.
             main_win.add_css_class("rootgate-card-layer");
             configure_overlay_window(&main_win, KeyboardMode::Exclusive);
         } else {
@@ -302,18 +413,21 @@ impl PromptController {
         title_col.set_valign(Align::Center);
         title_col.set_hexpand(true);
 
-        let (badge_text, headline_text) = match &request.kind {
+        let (badge_text, headline_text, stack_key) = match &request.kind {
             AuthKind::DirectPam { service } if service == "sudo" => (
                 "SUDO ELEVATION".to_string(),
                 "Allow this command to run as root?",
+                Some((service.clone(), request.target_user.clone())),
             ),
             AuthKind::DirectPam { service } => (
                 format!("{} ELEVATION", service.to_ascii_uppercase()),
                 "Allow this action with administrator rights?",
+                Some((service.clone(), request.target_user.clone())),
             ),
             AuthKind::Polkit => (
                 "ROOT ELEVATION".to_string(),
                 "Allow this app to run with root rights?",
+                None,
             ),
         };
 
@@ -346,13 +460,18 @@ impl PromptController {
         header.append(&message_lbl);
         card.append(&header);
 
-        // Details box inside bounded ScrolledWindow so long commands cannot push buttons off-screen.
+        // Details box inside bounded ScrolledWindow so long/stacked commands cannot push buttons off-screen.
         let details_box = GtkBox::new(Orientation::Vertical, 4);
         details_box.add_css_class("rootgate-details");
 
-        if let Some(cmd) = &request.command {
-            details_box.append(&meta_row("Command", cmd, true));
-        }
+        let commands_box = GtkBox::new(Orientation::Vertical, 2);
+        let first_cmd_row = request.command.as_deref().map(|cmd| {
+            let r = meta_row("Command", cmd, true);
+            commands_box.append(&r);
+            r
+        });
+        details_box.append(&commands_box);
+
         match &request.kind {
             AuthKind::DirectPam { service } => {
                 details_box.append(&meta_row("Service", service, false));
@@ -367,7 +486,7 @@ impl PromptController {
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
             .propagate_natural_height(true)
-            .max_content_height(200)
+            .max_content_height(220)
             .child(&details_box)
             .build();
         details_scroll.add_css_class("rootgate-scroll");
@@ -442,16 +561,13 @@ impl PromptController {
         root_center.append(&card);
         main_win.set_child(Some(&root_center));
 
-        // Put main_win first in windows list.
         windows.insert(0, main_win.clone());
 
-        // Handle external compositor/WM close requests cleanly on all overlay windows.
         for win in &windows {
             let this = self.clone();
-            let cookie = request.cookie.clone();
             win.connect_close_request(move |_| {
-                this.finish_active(
-                    &cookie,
+                this.finish_active_by_id(
+                    prompt_id,
                     AuthDecision::UserDenied("Denied by user".to_string()),
                     demo,
                 );
@@ -462,34 +578,36 @@ impl PromptController {
         let pending_prompt_reply: PromptReplySlot = Rc::new(RefCell::new(None));
         let active_cancel: CancelSlot = Rc::new(RefCell::new(None));
         let prompt_echo_mode = Rc::new(RefCell::new(false));
+        let guard_gen = Rc::new(Cell::new(0u64));
 
-        // Store active state.
-        *self.active.borrow_mut() = Some(ActivePrompt {
-            cookie: request.cookie.clone(),
+        let active_prompt = ActivePrompt {
+            prompt_id,
+            stack_key,
+            stacked: vec![StackedEntry {
+                cookie: request.cookie.clone(),
+                completion: Some(completion),
+                cmd_row: first_cmd_row,
+            }],
             windows: windows.clone(),
-            completion: Some(completion),
+            badge_label: badge,
+            commands_box,
+            allow_btn: allow_btn.clone(),
+            deny_btn: deny_btn.clone(),
+            guard_gen,
             pending_prompt_reply: pending_prompt_reply.clone(),
             active_cancel: active_cancel.clone(),
-        });
-
-        // Anti-accidental-approval guard on Allow button.
-        if self.config.guard_ms > 0 {
-            allow_btn.set_sensitive(false);
-            let allow_ref = allow_btn.clone();
-            glib::timeout_add_local_once(Duration::from_millis(self.config.guard_ms), move || {
-                allow_ref.set_sensitive(true);
-            });
-        }
+        };
+        active_prompt.arm_guard(self.config.guard_ms);
+        *self.active.borrow_mut() = Some(active_prompt);
 
         // Escape key denies immediately.
         let key_ctrl = EventControllerKey::new();
         {
             let this = self.clone();
-            let cookie = request.cookie.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, _| {
                 if key == gdk::Key::Escape {
-                    this.finish_active(
-                        &cookie,
+                    this.finish_active_by_id(
+                        prompt_id,
                         AuthDecision::UserDenied("Denied by user".to_string()),
                         demo,
                     );
@@ -503,10 +621,9 @@ impl PromptController {
         // Deny click handler.
         {
             let this = self.clone();
-            let cookie = request.cookie.clone();
             deny_btn.connect_clicked(move |_| {
-                this.finish_active(
-                    &cookie,
+                this.finish_active_by_id(
+                    prompt_id,
                     AuthDecision::UserDenied("Denied by user".to_string()),
                     demo,
                 );
@@ -552,7 +669,7 @@ impl PromptController {
             text_entry.connect_activate(move |_| submit());
         }
 
-        // Allow click handler: either submits pending password fallback or starts Polkit helper.
+        // Allow click handler.
         {
             let this = self.clone();
             let req = request.clone();
@@ -574,12 +691,12 @@ impl PromptController {
                 }
 
                 if demo {
-                    this.finish_active(&req.cookie, AuthDecision::Approved, true);
+                    this.finish_active_by_id(prompt_id, AuthDecision::Approved, true);
                     return;
                 }
 
                 if matches!(req.kind, AuthKind::DirectPam { .. }) {
-                    this.finish_active(&req.cookie, AuthDecision::Approved, false);
+                    this.finish_active_by_id(prompt_id, AuthDecision::Approved, false);
                     return;
                 }
 
@@ -591,7 +708,6 @@ impl PromptController {
                 status_label.set_text("Authorizing...");
                 status_label.set_visible(true);
 
-                // Cancel any prior helper attempt before starting a fresh one.
                 if let Some(prev) = active_cancel_c.borrow_mut().take() {
                     prev.cancel();
                 }
@@ -632,7 +748,6 @@ impl PromptController {
                 });
 
                 let this_c = this.clone();
-                let cookie = req.cookie.clone();
                 let pending_reply_c = pending_reply.clone();
                 let echo_mode_c = echo_mode.clone();
                 let prompt_box_c = prompt_box.clone();
@@ -678,8 +793,8 @@ impl PromptController {
                                 *pending_reply_c.borrow_mut() = None;
                                 match outcome {
                                     Ok(HelperOutcome::Success) => {
-                                        this_c.finish_active(
-                                            &cookie,
+                                        this_c.finish_active_by_id(
+                                            prompt_id,
                                             AuthDecision::Approved,
                                             false,
                                         );
