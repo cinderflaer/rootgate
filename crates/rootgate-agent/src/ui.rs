@@ -1,0 +1,718 @@
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use gtk4::gdk;
+use gtk4::gio::prelude::ListModelExt;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
+    EventControllerKey, Image, Label, Orientation, PasswordEntry, PolicyType, ScrolledWindow,
+};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use tokio::sync::oneshot;
+
+use crate::helper::{run_helper_session, zeroize_string, CancelHandle, HelperOutcome};
+use crate::polkit::{AuthRequest, UiCommand};
+
+const BUNDLED_DEFAULT_CSS: &str = include_str!("../../../themes/default.css");
+
+#[derive(Debug, Clone)]
+pub struct UiConfig {
+    pub theme_override: Option<PathBuf>,
+    pub guard_ms: u64,
+}
+
+enum WorkerToUi {
+    Prompt {
+        message: String,
+        echo: bool,
+        reply: mpsc::Sender<Option<String>>,
+    },
+    Status {
+        message: String,
+        is_error: bool,
+    },
+    Done(Result<HelperOutcome, String>),
+}
+
+type AuthCompletion = oneshot::Sender<Result<(), String>>;
+type PromptReplySlot = Rc<RefCell<Option<mpsc::Sender<Option<String>>>>>;
+type CancelSlot = Rc<RefCell<Option<CancelHandle>>>;
+
+struct QueuedAuth {
+    request: AuthRequest,
+    completion: AuthCompletion,
+}
+
+struct ActivePrompt {
+    cookie: String,
+    windows: Vec<ApplicationWindow>,
+    completion: Option<AuthCompletion>,
+    pending_prompt_reply: PromptReplySlot,
+    active_cancel: CancelSlot,
+}
+
+impl ActivePrompt {
+    fn close_all(&mut self, result: Result<(), String>) {
+        if let Some(cancel) = self.active_cancel.borrow_mut().take() {
+            cancel.cancel();
+        }
+        if let Some(tx) = self.pending_prompt_reply.borrow_mut().take() {
+            let _ = tx.send(None);
+        }
+        for win in self.windows.drain(..) {
+            win.close();
+        }
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(result);
+        }
+    }
+}
+
+pub struct PromptController {
+    app: Application,
+    config: UiConfig,
+    css_provider: CssProvider,
+    active: RefCell<Option<ActivePrompt>>,
+    queue: RefCell<VecDeque<QueuedAuth>>,
+    exit_code: Rc<Cell<i32>>,
+}
+
+impl PromptController {
+    pub fn new(app: Application, config: UiConfig, exit_code: Rc<Cell<i32>>) -> Rc<Self> {
+        let css_provider = CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css_provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_USER,
+            );
+        }
+        let controller = Rc::new(Self {
+            app,
+            config,
+            css_provider,
+            active: RefCell::new(None),
+            queue: RefCell::new(VecDeque::new()),
+            exit_code,
+        });
+        controller.reload_theme();
+        controller
+    }
+
+    pub fn reload_theme(&self) {
+        let css = resolve_theme_css(self.config.theme_override.as_deref());
+        self.css_provider.load_from_string(&css);
+    }
+
+    pub fn handle_command(self: &Rc<Self>, cmd: UiCommand) {
+        match cmd {
+            UiCommand::BeginAuth {
+                request,
+                completion,
+            } => {
+                if self.active.borrow().is_some() {
+                    self.queue.borrow_mut().push_back(QueuedAuth {
+                        request,
+                        completion,
+                    });
+                } else {
+                    self.present_request(request, completion, false, false);
+                }
+            }
+            UiCommand::CancelAuth { cookie } => {
+                let matches_active = self
+                    .active
+                    .borrow()
+                    .as_ref()
+                    .map(|a| a.cookie == cookie)
+                    .unwrap_or(false);
+                if matches_active {
+                    let active = self.active.borrow_mut().take();
+                    if let Some(mut active) = active {
+                        active.close_all(Err("Authentication cancelled by authority".to_string()));
+                    }
+                    self.present_next_queued();
+                } else {
+                    let mut q = self.queue.borrow_mut();
+                    q.retain(|item| item.request.cookie != cookie);
+                }
+            }
+            UiCommand::Quit { exit_code } => {
+                self.exit_code.set(exit_code);
+                let active = self.active.borrow_mut().take();
+                if let Some(mut active) = active {
+                    active.close_all(Err("Agent shutting down".to_string()));
+                }
+                let queued: Vec<_> = self.queue.borrow_mut().drain(..).collect();
+                for item in queued {
+                    let _ = item.completion.send(Err("Agent shutting down".to_string()));
+                }
+                self.app.quit();
+            }
+        }
+    }
+
+    pub fn show_demo(self: &Rc<Self>, password_mode: bool) {
+        let request = AuthRequest {
+            action_id: "org.freedesktop.policykit.exec".to_string(),
+            message: "Authentication is needed to run `/run/current-system/sw/bin/gparted` as the super user".to_string(),
+            icon_name: "dialog-password-symbolic".to_string(),
+            command: Some("/run/current-system/sw/bin/gparted /dev/nvme0n1".to_string()),
+            cookie: "demo-cookie".to_string(),
+            target_user: std::env::var("USER").unwrap_or_else(|_| "root".to_string()),
+        };
+        let (tx, _rx) = oneshot::channel();
+        self.present_request(request, tx, true, password_mode);
+    }
+
+    fn present_next_queued(self: &Rc<Self>) {
+        let next = self.queue.borrow_mut().pop_front();
+        if let Some(QueuedAuth {
+            request,
+            completion,
+        }) = next
+        {
+            self.present_request(request, completion, false, false);
+        }
+    }
+
+    fn finish_active(self: &Rc<Self>, cookie: &str, result: Result<(), String>, demo: bool) {
+        let is_same = self
+            .active
+            .borrow()
+            .as_ref()
+            .map(|a| a.cookie == cookie)
+            .unwrap_or(false);
+        if !is_same {
+            return;
+        }
+        let active = self.active.borrow_mut().take();
+        if let Some(mut active) = active {
+            active.close_all(result);
+        }
+        if demo {
+            self.app.quit();
+        } else {
+            self.present_next_queued();
+        }
+    }
+
+    fn present_request(
+        self: &Rc<Self>,
+        request: AuthRequest,
+        completion: AuthCompletion,
+        demo: bool,
+        demo_password: bool,
+    ) {
+        // Hot-reload theme CSS on every prompt so style edits apply instantly.
+        self.reload_theme();
+
+        let use_layer_shell = gtk4_layer_shell::is_supported();
+        let mut windows = Vec::new();
+
+        // Build primary overlay window with the UAC card.
+        let main_win = ApplicationWindow::builder()
+            .application(&self.app)
+            .title("rootgate")
+            .decorated(false)
+            .resizable(false)
+            .build();
+
+        let monitors: Vec<gdk::Monitor> = gdk::Display::default()
+            .map(|d| {
+                let model = d.monitors();
+                (0..model.n_items())
+                    .filter_map(|i| model.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if use_layer_shell {
+            // Dim every connected monitor (Secure Desktop style).
+            for monitor in &monitors {
+                let dim_win = ApplicationWindow::builder()
+                    .application(&self.app)
+                    .decorated(false)
+                    .resizable(false)
+                    .build();
+                dim_win.add_css_class("rootgate-backdrop");
+                let empty_surface = GtkBox::new(Orientation::Vertical, 0);
+                empty_surface.set_hexpand(true);
+                empty_surface.set_vexpand(true);
+                dim_win.set_child(Some(&empty_surface));
+                configure_overlay_window(&dim_win, KeyboardMode::None);
+                dim_win.set_monitor(Some(monitor));
+                windows.push(dim_win);
+            }
+
+            // Place the interactive card on the compositor's focused monitor (set_monitor(None))
+            // with a transparent surface so it doesn't double-dim over the backdrop layer.
+            main_win.add_css_class("rootgate-card-layer");
+            configure_overlay_window(&main_win, KeyboardMode::Exclusive);
+        } else {
+            main_win.add_css_class("rootgate-backdrop");
+        }
+
+        // Center container
+        let root_center = GtkBox::new(Orientation::Vertical, 0);
+        root_center.set_halign(Align::Center);
+        root_center.set_valign(Align::Center);
+        root_center.set_hexpand(true);
+        root_center.set_vexpand(true);
+
+        let card = GtkBox::new(Orientation::Vertical, 14);
+        card.add_css_class("rootgate-card");
+
+        // Header
+        let header = GtkBox::new(Orientation::Vertical, 6);
+        header.add_css_class("rootgate-header");
+
+        let badge_row = GtkBox::new(Orientation::Horizontal, 8);
+        badge_row.set_valign(Align::Center);
+        if !request.icon_name.trim().is_empty() {
+            let icon = Image::from_icon_name(request.icon_name.trim());
+            icon.add_css_class("rootgate-icon");
+            icon.set_pixel_size(16);
+            badge_row.append(&icon);
+        }
+
+        let badge = Label::new(Some("ADMINISTRATOR PRIVILEGE REQUEST"));
+        badge.add_css_class("rootgate-badge");
+        badge.set_halign(Align::Start);
+        badge_row.append(&badge);
+
+        let title = Label::new(Some("Allow this application to run with root rights?"));
+        title.add_css_class("rootgate-title");
+        title.set_halign(Align::Start);
+        title.set_wrap(true);
+        title.set_max_width_chars(56);
+        title.set_xalign(0.0);
+
+        let message_lbl = Label::new(Some(&request.message));
+        message_lbl.add_css_class("rootgate-message");
+        message_lbl.set_halign(Align::Start);
+        message_lbl.set_wrap(true);
+        message_lbl.set_max_width_chars(62);
+        message_lbl.set_lines(4);
+        message_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        message_lbl.set_xalign(0.0);
+
+        header.append(&badge_row);
+        header.append(&title);
+        header.append(&message_lbl);
+        card.append(&header);
+
+        // Details box inside bounded ScrolledWindow so long commands cannot push buttons off-screen.
+        let details_box = GtkBox::new(Orientation::Vertical, 6);
+        details_box.add_css_class("rootgate-details");
+
+        details_box.append(&meta_row("Action", &request.action_id, false));
+        details_box.append(&meta_row("Identity", &request.target_user, false));
+        if let Some(cmd) = &request.command {
+            details_box.append(&meta_row("Command", cmd, true));
+        }
+
+        let details_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(220)
+            .child(&details_box)
+            .build();
+        card.append(&details_scroll);
+
+        // Password / text fallback container (hidden unless PAM prompts for input).
+        let prompt_box = GtkBox::new(Orientation::Vertical, 6);
+        prompt_box.add_css_class("rootgate-password-box");
+        prompt_box.set_visible(demo_password);
+
+        let prompt_label = Label::new(Some("Password:"));
+        prompt_label.add_css_class("rootgate-meta-key");
+        prompt_label.set_halign(Align::Start);
+
+        let password_entry = PasswordEntry::new();
+        password_entry.add_css_class("rootgate-password-entry");
+        password_entry.set_show_peek_icon(true);
+
+        let text_entry = Entry::new();
+        text_entry.add_css_class("rootgate-password-entry");
+        text_entry.set_visible(false);
+
+        prompt_box.append(&prompt_label);
+        prompt_box.append(&password_entry);
+        prompt_box.append(&text_entry);
+        card.append(&prompt_box);
+
+        // Status / Error line
+        let status_label = Label::new(None);
+        status_label.add_css_class("rootgate-status");
+        status_label.set_halign(Align::Start);
+        status_label.set_wrap(true);
+        status_label.set_max_width_chars(62);
+        status_label.set_xalign(0.0);
+        status_label.set_visible(false);
+        card.append(&status_label);
+
+        // Action buttons
+        let actions = GtkBox::new(Orientation::Horizontal, 10);
+        actions.add_css_class("rootgate-actions");
+        actions.set_halign(Align::End);
+
+        let deny_btn = Button::with_label("Deny");
+        deny_btn.add_css_class("rootgate-deny");
+
+        let allow_btn = Button::with_label(if demo_password {
+            "Authenticate"
+        } else {
+            "Allow"
+        });
+        allow_btn.add_css_class("rootgate-allow");
+
+        actions.append(&deny_btn);
+        actions.append(&allow_btn);
+        card.append(&actions);
+
+        root_center.append(&card);
+        main_win.set_child(Some(&root_center));
+
+        // Put main_win first in windows list.
+        windows.insert(0, main_win.clone());
+
+        // Handle external compositor/WM close requests cleanly on all overlay windows.
+        for win in &windows {
+            let this = self.clone();
+            let cookie = request.cookie.clone();
+            win.connect_close_request(move |_| {
+                this.finish_active(&cookie, Err("Denied by user".to_string()), demo);
+                glib::Propagation::Proceed
+            });
+        }
+
+        let pending_prompt_reply: PromptReplySlot = Rc::new(RefCell::new(None));
+        let active_cancel: CancelSlot = Rc::new(RefCell::new(None));
+        let prompt_echo_mode = Rc::new(RefCell::new(false));
+
+        // Store active state.
+        *self.active.borrow_mut() = Some(ActivePrompt {
+            cookie: request.cookie.clone(),
+            windows: windows.clone(),
+            completion: Some(completion),
+            pending_prompt_reply: pending_prompt_reply.clone(),
+            active_cancel: active_cancel.clone(),
+        });
+
+        // Anti-accidental-approval guard on Allow button.
+        if self.config.guard_ms > 0 {
+            allow_btn.set_sensitive(false);
+            let allow_ref = allow_btn.clone();
+            glib::timeout_add_local_once(Duration::from_millis(self.config.guard_ms), move || {
+                allow_ref.set_sensitive(true);
+            });
+        }
+
+        // Escape key denies immediately.
+        let key_ctrl = EventControllerKey::new();
+        {
+            let this = self.clone();
+            let cookie = request.cookie.clone();
+            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    this.finish_active(&cookie, Err("Denied by user".to_string()), demo);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        main_win.add_controller(key_ctrl);
+
+        // Deny click handler.
+        {
+            let this = self.clone();
+            let cookie = request.cookie.clone();
+            deny_btn.connect_clicked(move |_| {
+                this.finish_active(&cookie, Err("Denied by user".to_string()), demo);
+            });
+        }
+
+        // Submit helper for password/text fallback entries.
+        let submit_prompt_input = {
+            let pending_reply = pending_prompt_reply.clone();
+            let echo_mode = prompt_echo_mode.clone();
+            let password_entry = password_entry.clone();
+            let text_entry = text_entry.clone();
+            let allow_btn = allow_btn.clone();
+            let status_label = status_label.clone();
+            Rc::new(move || {
+                if let Some(tx) = pending_reply.borrow_mut().take() {
+                    let mut text = if *echo_mode.borrow() {
+                        let s = text_entry.text().to_string();
+                        text_entry.set_text("");
+                        s
+                    } else {
+                        let s = password_entry.text().to_string();
+                        password_entry.set_text("");
+                        s
+                    };
+                    allow_btn.set_sensitive(false);
+                    status_label.remove_css_class("rootgate-error");
+                    status_label.set_text("Verifying...");
+                    status_label.set_visible(true);
+                    if tx.send(Some(std::mem::take(&mut text))).is_err() {
+                        zeroize_string(&mut text);
+                    }
+                }
+            })
+        };
+
+        {
+            let submit = submit_prompt_input.clone();
+            password_entry.connect_activate(move |_| submit());
+        }
+        {
+            let submit = submit_prompt_input.clone();
+            text_entry.connect_activate(move |_| submit());
+        }
+
+        // Allow click handler: either submits pending password fallback or starts Polkit helper.
+        {
+            let this = self.clone();
+            let req = request.clone();
+            let pending_reply = pending_prompt_reply.clone();
+            let active_cancel_c = active_cancel.clone();
+            let echo_mode = prompt_echo_mode.clone();
+            let prompt_box = prompt_box.clone();
+            let prompt_label = prompt_label.clone();
+            let password_entry = password_entry.clone();
+            let text_entry = text_entry.clone();
+            let status_label = status_label.clone();
+            let allow_btn_c = allow_btn.clone();
+            let submit = submit_prompt_input.clone();
+
+            allow_btn.connect_clicked(move |_| {
+                if pending_reply.borrow().is_some() {
+                    submit();
+                    return;
+                }
+
+                if demo {
+                    status_label.remove_css_class("rootgate-error");
+                    status_label.set_text("Demo approved.");
+                    status_label.set_visible(true);
+                    let this_c = this.clone();
+                    let cookie = req.cookie.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(250), move || {
+                        this_c.finish_active(&cookie, Ok(()), true);
+                    });
+                    return;
+                }
+
+                allow_btn_c.set_sensitive(false);
+                prompt_box.set_visible(false);
+                password_entry.set_text("");
+                text_entry.set_text("");
+                status_label.remove_css_class("rootgate-error");
+                status_label.set_text("Authorizing...");
+                status_label.set_visible(true);
+
+                // Cancel any prior helper attempt before starting a fresh one.
+                if let Some(prev) = active_cancel_c.borrow_mut().take() {
+                    prev.cancel();
+                }
+                let cancel_handle = CancelHandle::new();
+                *active_cancel_c.borrow_mut() = Some(cancel_handle.clone());
+
+                let (worker_tx, worker_rx) = async_channel::unbounded::<WorkerToUi>();
+                let target_user = req.target_user.clone();
+                let cookie = req.cookie.clone();
+
+                std::thread::spawn(move || {
+                    let result = run_helper_session(
+                        &target_user,
+                        &cookie,
+                        &cancel_handle,
+                        |msg, echo| {
+                            let (reply_tx, reply_rx) = mpsc::channel();
+                            if worker_tx
+                                .send_blocking(WorkerToUi::Prompt {
+                                    message: msg.to_string(),
+                                    echo,
+                                    reply: reply_tx,
+                                })
+                                .is_err()
+                            {
+                                return None;
+                            }
+                            reply_rx.recv().ok().flatten()
+                        },
+                        |msg, is_error| {
+                            let _ = worker_tx.send_blocking(WorkerToUi::Status {
+                                message: msg.to_string(),
+                                is_error,
+                            });
+                        },
+                    );
+                    let _ = worker_tx.send_blocking(WorkerToUi::Done(result));
+                });
+
+                let this_c = this.clone();
+                let cookie = req.cookie.clone();
+                let pending_reply_c = pending_reply.clone();
+                let echo_mode_c = echo_mode.clone();
+                let prompt_box_c = prompt_box.clone();
+                let prompt_label_c = prompt_label.clone();
+                let password_entry_c = password_entry.clone();
+                let text_entry_c = text_entry.clone();
+                let status_label_c = status_label.clone();
+                let allow_btn_done = allow_btn_c.clone();
+
+                glib::MainContext::default().spawn_local(async move {
+                    while let Ok(ev) = worker_rx.recv().await {
+                        match ev {
+                            WorkerToUi::Prompt {
+                                message,
+                                echo,
+                                reply,
+                            } => {
+                                *echo_mode_c.borrow_mut() = echo;
+                                *pending_reply_c.borrow_mut() = Some(reply);
+                                prompt_label_c.set_text(&message);
+                                prompt_box_c.set_visible(true);
+                                password_entry_c.set_visible(!echo);
+                                text_entry_c.set_visible(echo);
+                                status_label_c.set_visible(false);
+                                allow_btn_done.set_label("Authenticate");
+                                allow_btn_done.set_sensitive(true);
+                                if echo {
+                                    text_entry_c.grab_focus();
+                                } else {
+                                    password_entry_c.grab_focus();
+                                }
+                            }
+                            WorkerToUi::Status { message, is_error } => {
+                                if is_error {
+                                    status_label_c.add_css_class("rootgate-error");
+                                } else {
+                                    status_label_c.remove_css_class("rootgate-error");
+                                }
+                                status_label_c.set_text(&message);
+                                status_label_c.set_visible(true);
+                            }
+                            WorkerToUi::Done(outcome) => {
+                                *pending_reply_c.borrow_mut() = None;
+                                match outcome {
+                                    Ok(HelperOutcome::Success) => {
+                                        this_c.finish_active(&cookie, Ok(()), false);
+                                        break;
+                                    }
+                                    Ok(HelperOutcome::Cancelled) => {
+                                        break;
+                                    }
+                                    Ok(HelperOutcome::Failure(reason)) => {
+                                        prompt_box_c.set_visible(false);
+                                        password_entry_c.set_text("");
+                                        text_entry_c.set_text("");
+                                        let msg = reason
+                                            .unwrap_or_else(|| "Authentication failed".to_string());
+                                        status_label_c.add_css_class("rootgate-error");
+                                        status_label_c.set_text(&msg);
+                                        status_label_c.set_visible(true);
+                                        allow_btn_done.set_label("Retry");
+                                        allow_btn_done.set_sensitive(true);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        prompt_box_c.set_visible(false);
+                                        password_entry_c.set_text("");
+                                        text_entry_c.set_text("");
+                                        status_label_c.add_css_class("rootgate-error");
+                                        status_label_c.set_text(&err);
+                                        status_label_c.set_visible(true);
+                                        allow_btn_done.set_label("Retry");
+                                        allow_btn_done.set_sensitive(true);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        }
+
+        // Present all overlay windows (dimmed backdrops first, primary card on top).
+        for win in windows.iter().rev() {
+            win.present();
+        }
+    }
+}
+
+fn configure_overlay_window(win: &ApplicationWindow, keyboard: KeyboardMode) {
+    win.init_layer_shell();
+    win.set_namespace(Some("rootgate"));
+    win.set_layer(Layer::Overlay);
+    win.set_anchor(Edge::Top, true);
+    win.set_anchor(Edge::Bottom, true);
+    win.set_anchor(Edge::Left, true);
+    win.set_anchor(Edge::Right, true);
+    win.set_exclusive_zone(-1);
+    win.set_keyboard_mode(keyboard);
+}
+
+fn meta_row(key: &str, value: &str, monospace: bool) -> GtkBox {
+    let row = GtkBox::new(Orientation::Vertical, 2);
+    let k = Label::new(Some(key));
+    k.add_css_class("rootgate-meta-key");
+    k.set_halign(Align::Start);
+
+    let v = Label::new(Some(value));
+    v.add_css_class(if monospace {
+        "rootgate-command"
+    } else {
+        "rootgate-meta-val"
+    });
+    v.set_halign(Align::Start);
+    v.set_wrap(true);
+    v.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    v.set_max_width_chars(56);
+    v.set_xalign(0.0);
+    v.set_selectable(true);
+
+    row.append(&k);
+    row.append(&v);
+    row
+}
+
+pub fn default_user_theme_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("rootgate").join("theme.css"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("rootgate").join("theme.css"))
+}
+
+pub fn resolve_theme_css(override_path: Option<&Path>) -> String {
+    if let Some(path) = override_path {
+        if let Ok(css) = std::fs::read_to_string(path) {
+            return css;
+        }
+        eprintln!(
+            "rootgate-agent: failed to read theme '{}', falling back to default",
+            path.display()
+        );
+    } else if let Some(user_path) = default_user_theme_path() {
+        if let Ok(css) = std::fs::read_to_string(&user_path) {
+            return css;
+        }
+    }
+    BUNDLED_DEFAULT_CSS.to_string()
+}

@@ -2,24 +2,89 @@
 
 A stylizable, Windows-UAC-style system-wide Polkit authentication agent for Linux/Wayland.
 
-Instead of typing a root/sudo password on every elevation, `rootgate` intercepts system Polkit elevation requests (`pkexec`, `systemd`, `virt-manager`, etc.) and presents a full-screen dimmed Wayland overlay (`wlr-layer-shell` + GTK4 CSS) with **Allow / Deny** consent.
+Instead of typing a root/sudo password on every elevation, `rootgate` intercepts system Polkit requests (`pkexec`, `gparted`, `virt-manager`, `systemctl`, or any custom app wrapped with `pkexec`) and presents a full-screen dimmed Wayland overlay (`wlr-layer-shell` + GTK4 CSS) with **Allow / Deny** consent.
 
 ## Architecture
 
-- **`crates/rootgate-agent`** — Unprivileged desktop daemon implementing `org.freedesktop.PolicyKit1.AuthenticationAgent` over D-Bus and rendering the CSS-stylizable GTK4 + `gtk4-layer-shell` overlay prompt.
-- **`crates/pam-rootgate`** — Minimal PAM module (`pam_rootgate.so`) that verifies a single-use, session-bound approval token from `rootgate-agent` (with optional fallback to password/FIDO2 for high-risk actions).
-- **`themes/default.css`** — Starter GTK4 stylesheet controlling backdrop dimming, card layout, typography, and Allow/Deny button styling.
+- **`crates/rootgate-agent`** — Unprivileged desktop daemon started automatically via `systemd --user` (`graphical-session.target`). Exports `org.freedesktop.PolicyKit1.AuthenticationAgent` on the system D-Bus, renders the CSS-stylizable GTK4 + `gtk4-layer-shell` multi-monitor overlay, and talks to Polkit's `/run/polkit/agent-helper.socket` (with fallback to legacy setuid `polkit-agent-helper-1`).
+- **`crates/pam-rootgate`** — Minimal PAM module (`pam_rootgate.so`) installed ahead of `pam_unix.so` in `/etc/pam.d/polkit-1` (`sufficient`). Verifies:
+  1. Allowed PAM service (`polkit-1` by default).
+  2. Kernel-authenticated peer process (`SO_PEERCRED` on the Polkit socket FD, or `getppid()` on legacy pipes) pinned via an `O_DIRECTORY` `/proc/<pid>` fd to prevent PID-reuse TOCTOU.
+  3. Exact inode + canonical path match against a root-owned, non-writable `agent_exe` binary, plus systemd unit cgroup pinning (`cgroup_suffix=/rootgate-agent.service`).
+  4. Process integrity before and after the challenge (`TracerPid == 0`, UID match, strict environment checks blocking `LD_PRELOAD`/`LD_AUDIT`/`DBUS_SYSTEM_BUS_ADDRESS`/untrusted library paths and enforcing `GDK_BACKEND=wayland`).
+  5. Caller membership in the configured admin group (default `wheel`) and valid target user (`self` or `root`).
+  6. Per-call 192-bit CSPRNG nonce challenge-response (`ROOTGATE_CONSENT_V1:<nonce>` -> `CONSENT_OK:<nonce>`) compared in constant time with volatile secret zeroization.
+  Any failure returns `PAM_IGNORE`, falling back seamlessly to standard password authentication inside the same stylizable UI.
 
-## Security Principles
+> **Security note:** Like Windows UAC consent prompts for administrator accounts, passwordless click-to-approve protects against accidental elevation and untrusted UI spoofing, while a fully compromised same-UID desktop session is not a hard root isolation boundary. Set `passwordlessConsent = false` (or use custom Polkit rules) whenever you want mandatory password authentication.
+- **`themes/default.css`** — Default GTK4 stylesheet. Copy to `~/.config/rootgate/theme.css` to customize; themes hot-reload automatically on every prompt.
+- **`nix/module.nix`** — NixOS module that enables `systemd.user.services.rootgate-agent` autostart and configures `/etc/pam.d/polkit-1` declaratively.
 
-1. **Unprivileged UI:** The GTK4/Wayland prompt never runs as `root`.
-2. **Wayland "Secure Desktop" isolation:** Rendered on the `overlay` layer with exclusive keyboard interactivity so unprivileged windows cannot spoof or inject clicks.
-3. **Anti-spoofing token verification:** Approval is bound to a single-use Polkit cookie and authenticated session state rather than an open unauthenticated socket.
-4. **Optional escalation tiers:** Policy rules can require a password or FIDO2 touch for specific Polkit action IDs while allowing one-click approval for routine admin prompts.
+## Preview & Theme Development
 
-## Development
+Preview the overlay immediately without root privileges:
 
 ```bash
 nix develop
-cargo check
+cargo run -p rootgate-agent -- --demo
+# Or test a custom stylesheet live:
+cargo run -p rootgate-agent -- --demo --theme ~/.config/rootgate/theme.css
 ```
+
+### CSS Selectors
+
+| Selector | Element |
+| --- | --- |
+| `window.rootgate-backdrop` | Full-screen dimmed overlay on all monitors |
+| `.rootgate-card` | Centered elevation dialog container |
+| `.rootgate-badge` | Top privilege badge label |
+| `.rootgate-title` | Main headline |
+| `.rootgate-message` | Polkit action message |
+| `.rootgate-details` | Metadata container (Action, Identity, Command) |
+| `.rootgate-meta-key` / `.rootgate-meta-val` | Detail key/value labels |
+| `.rootgate-command` | Monospaced command/program label |
+| `.rootgate-password-box` / `.rootgate-password-entry` | Fallback password/text input (shown only if PAM prompts) |
+| `.rootgate-status` / `.rootgate-error` | Inline status and error feedback |
+| `button.rootgate-allow` / `button.rootgate-deny` | Action buttons |
+
+## NixOS Installation (Autostart + Passwordless Consent)
+
+Add `rootgate` to your NixOS flake inputs and enable the module:
+
+```nix
+{
+  inputs.rootgate.url = "github:cinderflaer/rootgate";
+
+  outputs = { nixpkgs, rootgate, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      modules = [
+        rootgate.nixosModules.default
+        {
+          services.rootgate = {
+            enable = true;
+            passwordlessConsent = true;
+            allowedGroup = "wheel";
+            guardMs = 300;
+            # themeFile = ./my-uac-theme.css; # optional; defaults to ~/.config/rootgate/theme.css
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+Disable any conflicting Polkit authentication agent (`polkit-kde-agent`, `polkit-gnome`, `hyprpolkitagent`, etc.) so `rootgate-agent` owns your session's Polkit registration.
+
+## Making Any App Always Start As Root
+
+Point its `.desktop` file to `pkexec`:
+
+```ini
+[Desktop Entry]
+Name=My Root App
+Exec=pkexec /path/to/my-root-app
+Type=Application
+```
+
+Clicking the app launches it through Polkit, pops up your styled `rootgate` overlay automatically, and starts it as `root` once you click **Allow**.

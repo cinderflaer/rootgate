@@ -1,0 +1,116 @@
+self:
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.rootgate;
+  defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  agentExecArgs =
+    [
+      "${cfg.package}/bin/rootgate-agent"
+      "--guard-ms"
+      (toString cfg.guardMs)
+    ]
+    ++ lib.optionals (cfg.themeFile != null) [
+      "--theme"
+      (toString cfg.themeFile)
+    ]
+    ++ cfg.extraArgs;
+in
+{
+  options.services.rootgate = {
+    enable = lib.mkEnableOption "rootgate stylizable Polkit UAC authentication agent";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = defaultPkg;
+      description = "The rootgate package providing rootgate-agent and pam_rootgate.so.";
+    };
+
+    passwordlessConsent = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install pam_rootgate.so ahead of pam_unix in /etc/pam.d/polkit-1 so clicking
+        Allow in the rootgate Wayland overlay grants elevation without typing a password.
+        If disabled (or if verification fails), PAM falls back to standard password auth.
+      '';
+    };
+
+    allowedGroup = lib.mkOption {
+      type = lib.types.strMatching "^[a-zA-Z0-9._-]+$";
+      default = "wheel";
+      description = "Unix group permitted to use passwordless Allow/Deny consent.";
+    };
+
+    guardMs = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 300;
+      description = "Milliseconds before the Allow button becomes clickable (anti-accidental keypress guard).";
+    };
+
+    themeFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        Optional path to a custom GTK4 CSS theme file. When null, rootgate-agent loads
+        ~/.config/rootgate/theme.css if present, otherwise its bundled default theme.
+      '';
+    };
+
+    debug = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Enable non-secret debug logging in pam_rootgate (logged to journald).";
+    };
+
+    extraArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional CLI arguments passed to rootgate-agent.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    security.polkit.enable = true;
+
+    environment.systemPackages = [ cfg.package ];
+
+    security.pam.services.polkit-1.rules.auth.rootgate = lib.mkIf cfg.passwordlessConsent {
+      # Run directly before NixOS's default pam_unix rule (order 11700).
+      order = 11500;
+      control = "sufficient";
+      modulePath = "${cfg.package}/lib/security/pam_rootgate.so";
+      args =
+        [
+          "agent_exe=${cfg.package}/libexec/rootgate-agent"
+          "group=${cfg.allowedGroup}"
+          "service=polkit-1"
+          "cgroup_suffix=/rootgate-agent.service"
+        ]
+        ++ lib.optional cfg.debug "debug";
+    };
+
+    systemd.user.services.rootgate-agent = {
+      description = "rootgate stylizable Polkit UAC authentication agent";
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = lib.escapeShellArgs agentExecArgs;
+        Environment = [ "GDK_BACKEND=wayland" ];
+        UnsetEnvironment = [
+          "GTK_PATH"
+          "GTK_MODULES"
+          "GTK4_MODULES"
+          "LD_PRELOAD"
+          "LD_AUDIT"
+          "DBUS_SYSTEM_BUS_ADDRESS"
+        ];
+        Restart = "on-failure";
+        RestartSec = 1;
+      };
+    };
+  };
+}
