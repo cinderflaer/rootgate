@@ -24,7 +24,7 @@ optdepends=(
 options=('!lto')
 install=rootgate.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('86f09cc4e7c25c5a97a595dceea461fce7d1818e2eed0826e047d81f1d99a61d')
 
 prepare() {
   cd "$pkgname-$pkgver"
