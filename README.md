@@ -47,6 +47,39 @@ cargo run -p rootgate-agent -- --demo --theme ~/.config/rootgate/theme.css
 | `.rootgate-status` / `.rootgate-error` | Inline status and error feedback |
 | `button.rootgate-allow` / `button.rootgate-deny` | Action buttons |
 
+## Arch Linux (AUR — Automatic Setup)
+
+Install `rootgate` from the AUR with your preferred helper (`yay`, `paru`, or `makepkg`):
+
+```bash
+yay -S rootgate
+# or
+paru -S rootgate
+```
+
+The package automatically:
+
+- Installs `/usr/bin/rootgate-agent`, `/usr/lib/security/pam_rootgate.so`, and `/usr/lib/systemd/user/rootgate-agent.service`
+- Configures `/etc/pam.d/polkit-1` and `/etc/pam.d/sudo` with `pam_rootgate.so` (cleanly falling back to password authentication over SSH, TTY, or whenever the agent is stopped)
+- Installs a 5-minute global sudo timestamp in `/etc/sudoers.d/10-rootgate`
+- Enables `rootgate-agent.service` globally for `graphical-session.target`
+
+Disable any conflicting Polkit agent (`hyprpolkitagent`, `polkit-kde-agent`, `polkit-gnome`, etc.), then start the agent immediately (or log out and back in):
+
+```bash
+systemctl --user enable --now rootgate-agent.service
+```
+
+Inspect, customize, or disable PAM/systemd integration at any time using `rootgate-setup`:
+
+```bash
+rootgate-setup status
+sudo rootgate-setup enable --group wheel     # or --no-sudo / --no-polkit / --debug
+sudo rootgate-setup disable
+```
+
+Uninstalling the package (`pacman -R rootgate`) cleanly removes all managed PAM entries and disables the global systemd user unit.
+
 ## NixOS Installation (Autostart + Passwordless Consent)
 
 Add `rootgate` to your NixOS flake inputs and enable the module:

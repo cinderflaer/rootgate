@@ -71,7 +71,7 @@ const FORBIDDEN_ENV_VARS: &[&[u8]] = &[
 ];
 
 /// Path-list environment variables whose entries must only reside under immutable root-managed
-/// store/driver prefixes (`/nix/store/`, `/run/opengl-driver/`, `/run/current-system/sw/`).
+/// store/system/driver prefixes (NixOS store/driver paths and standard FHS system paths).
 const RESTRICTED_PATH_ENV_VARS: &[&[u8]] = &[
     b"LD_LIBRARY_PATH",
     b"GIO_EXTRA_MODULES",
@@ -88,6 +88,12 @@ const TRUSTED_PATH_PREFIXES: &[&[u8]] = &[
     b"/nix/store/",
     b"/run/opengl-driver/",
     b"/run/current-system/sw/",
+    b"/usr/lib/",
+    b"/usr/lib64/",
+    b"/usr/share/",
+    b"/lib/",
+    b"/lib64/",
+    b"/etc/vulkan/",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +214,7 @@ pub fn expected_response(nonce_hex: &str) -> String {
 
 fn path_entry_is_trusted(entry: &[u8]) -> bool {
     // Reject empty entries: in glibc ld.so an empty LD_LIBRARY_PATH entry searches CWD (`.`).
-    if entry.is_empty() {
+    if entry.is_empty() || entry.contains(&b';') {
         return false;
     }
     if entry.split(|&b| b == b'/').any(|seg| seg == b"..") {
@@ -242,7 +248,8 @@ pub fn environ_is_clean(raw_environ: &[u8]) -> bool {
         }
 
         if RESTRICTED_PATH_ENV_VARS.contains(&key) {
-            for part in val.split(|&b| b == b':') {
+            // glibc ld.so treats both ':' and ';' as separators in LD_LIBRARY_PATH.
+            for part in val.split(|&b| b == b':' || b == b';') {
                 if !path_entry_is_trusted(part) {
                     return false;
                 }
@@ -316,6 +323,85 @@ pub fn session_is_local_active_graphical(raw_session: &str, expected_uid: libc::
     uid_ok && remote_ok && active_ok && graphical_ok
 }
 
+/// Validates whether a systemd-logind session file represents a local `systemd --user`
+/// manager session (`CLASS=manager`, `REMOTE=0`, `UID=<expected_uid>`). Terminals launched via
+/// `systemd --user` (e.g. KDE Plasma 6, GNOME, Hyprland+uwsm, `foot --server`) run inside this
+/// session rather than directly in the login session.
+pub fn session_is_local_user_manager(raw_session: &str, expected_uid: libc::uid_t) -> bool {
+    let mut uid_ok = false;
+    let mut remote_ok = false;
+    let mut manager_class = false;
+    let expected_uid_str = expected_uid.to_string();
+
+    for line in raw_session.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("UID=") {
+            uid_ok = v == expected_uid_str;
+        } else if let Some(v) = trimmed.strip_prefix("REMOTE=") {
+            remote_ok = v == "0" || v == "no";
+        } else if let Some(v) = trimmed.strip_prefix("CLASS=") {
+            manager_class = v == "manager" || v == "manager-early";
+        }
+    }
+
+    uid_ok && remote_ok && manager_class
+}
+
+/// Extracts `DISPLAY=<session_id>` from `/run/systemd/users/<uid>`.
+pub fn extract_user_display_session(raw_user: &str) -> Option<String> {
+    for line in raw_user.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("DISPLAY=") {
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn cgroup_belongs_to_user_manager(raw_cgroup: &str, expected_uid: libc::uid_t) -> bool {
+    let prefix = format!("/user.slice/user-{expected_uid}.slice/user@{expected_uid}.service/");
+    raw_cgroup.lines().any(|line| {
+        line.splitn(3, ':')
+            .nth(2)
+            .is_some_and(|path| path.starts_with(&prefix))
+    })
+}
+
+fn read_systemd_session(sid: &str) -> Result<String, &'static str> {
+    if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("invalid systemd session id");
+    }
+    let path = PathBuf::from(format!("/run/systemd/sessions/{sid}"));
+    let mut session_buf = String::new();
+    fs::File::open(&path)
+        .map_err(|_| "cannot open systemd session metadata")?
+        .take(MAX_SESSION_BYTES as u64)
+        .read_to_string(&mut session_buf)
+        .map_err(|_| "cannot read systemd session metadata")?;
+    Ok(session_buf)
+}
+
+fn verify_user_display_is_local_active_graphical(expected_uid: libc::uid_t) -> Result<(), &'static str> {
+    let user_path = PathBuf::from(format!("/run/systemd/users/{expected_uid}"));
+    let mut user_buf = String::new();
+    fs::File::open(&user_path)
+        .map_err(|_| "cannot open systemd user metadata")?
+        .take(MAX_SESSION_BYTES as u64)
+        .read_to_string(&mut user_buf)
+        .map_err(|_| "cannot read systemd user metadata")?;
+
+    let display_sid =
+        extract_user_display_session(&user_buf).ok_or("user has no active display session")?;
+    let display_buf = read_systemd_session(&display_sid)?;
+    if session_is_local_active_graphical(&display_buf, expected_uid) {
+        Ok(())
+    } else {
+        Err("user display session is not a local active graphical session")
+    }
+}
+
 pub fn verify_local_graphical_session(expected_uid: libc::uid_t) -> Result<(), &'static str> {
     let mut sid_raw = String::new();
     fs::File::open("/proc/self/sessionid")
@@ -325,24 +411,34 @@ pub fn verify_local_graphical_session(expected_uid: libc::uid_t) -> Result<(), &
         .map_err(|_| "cannot read /proc/self/sessionid")?;
 
     let sid = sid_raw.trim();
-    // 4294967295 (u32::MAX) means unset audit session ID.
+    // 4294967295 (u32::MAX) means unset audit session ID (e.g. processes spawned by systemd --user
+    // on kernels/configs without a manager audit session). Only allow fallback if this process is
+    // strictly inside `user@<expected_uid>.service`.
     if sid.is_empty() || sid == "4294967295" || !sid.bytes().all(|b| b.is_ascii_digit()) {
+        let mut cgroup_buf = String::new();
+        fs::File::open("/proc/self/cgroup")
+            .map_err(|_| "no active login session id")?
+            .take(MAX_CGROUP_BYTES as u64)
+            .read_to_string(&mut cgroup_buf)
+            .map_err(|_| "no active login session id")?;
+        if cgroup_belongs_to_user_manager(&cgroup_buf, expected_uid) {
+            return verify_user_display_is_local_active_graphical(expected_uid);
+        }
         return Err("no active login session id");
     }
 
-    let path = PathBuf::from(format!("/run/systemd/sessions/{sid}"));
-    let mut session_buf = String::new();
-    fs::File::open(&path)
-        .map_err(|_| "cannot open systemd session metadata")?
-        .take(MAX_SESSION_BYTES as u64)
-        .read_to_string(&mut session_buf)
-        .map_err(|_| "cannot read systemd session metadata")?;
-
+    let session_buf = read_systemd_session(sid)?;
     if session_is_local_active_graphical(&session_buf, expected_uid) {
-        Ok(())
-    } else {
-        Err("caller session is not a local active graphical session for this user")
+        return Ok(());
     }
+
+    // Modern systemd puts `systemd --user` apps (KDE Plasma 6, GNOME, Hyprland+uwsm, foot-server)
+    // in a local `CLASS=manager` session. Bind it to the user's active local graphical display.
+    if session_is_local_user_manager(&session_buf, expected_uid) {
+        return verify_user_display_is_local_active_graphical(expected_uid);
+    }
+
+    Err("caller session is not a local active graphical session for this user")
 }
 
 pub fn verify_binary_metadata(meta: &fs::Metadata) -> Result<(), &'static str> {
@@ -602,6 +698,10 @@ mod tests {
         let clean = b"PATH=/usr/bin\0GDK_BACKEND=wayland\0LD_LIBRARY_PATH=/run/opengl-driver/lib:/nix/store/abc-lib/lib\0LD_PRELOAD=\0";
         assert!(environ_is_clean(clean));
 
+        // Standard FHS / Arch Linux system prefixes must also be accepted.
+        let clean_fhs = b"GDK_BACKEND=wayland\0VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json\0LIBGL_DRIVERS_PATH=/usr/lib/dri\0GIO_EXTRA_MODULES=/usr/lib/gio/modules\0";
+        assert!(environ_is_clean(clean_fhs));
+
         // Empty entry in LD_LIBRARY_PATH triggers CWD lookup in glibc ld.so and must be rejected.
         assert!(!environ_is_clean(b"LD_LIBRARY_PATH=:/nix/store/abc/lib\0"));
         assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/nix/store/abc/lib:\0"));
@@ -610,6 +710,9 @@ mod tests {
         assert!(!environ_is_clean(b"LD_PRELOAD=/tmp/evil.so\0"));
         assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/tmp/evil\0"));
         assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/nix/store/../tmp/evil\0"));
+        assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/usr/lib/../tmp/evil\0"));
+        assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/usr/lib/;/tmp/evil\0"));
+        assert!(!environ_is_clean(b"LD_LIBRARY_PATH=/usr/lib/;\0"));
         assert!(!environ_is_clean(b"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/fake\0"));
         assert!(!environ_is_clean(b"GDK_BACKEND=broadway\0"));
         assert!(!environ_is_clean(b"GTK4_MODULES=evil\0"));
@@ -628,16 +731,29 @@ mod tests {
         let cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/rootgate-agent.service\n";
         assert!(cgroup_matches_suffix(cg, "/rootgate-agent.service"));
         assert!(!cgroup_matches_suffix(cg, "/other.service"));
+        assert!(cgroup_belongs_to_user_manager(cg, 1000));
+        assert!(!cgroup_belongs_to_user_manager(cg, 1001));
 
         let wayland_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=wayland\nCLASS=user\n";
         assert!(session_is_local_active_graphical(wayland_session, 1000));
         assert!(!session_is_local_active_graphical(wayland_session, 1001));
 
+        let manager_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=unspecified\nCLASS=manager\n";
+        assert!(!session_is_local_active_graphical(manager_session, 1000));
+        assert!(session_is_local_user_manager(manager_session, 1000));
+        assert!(!session_is_local_user_manager(manager_session, 1001));
+
+        let user_meta = "NAME=arch\nSTATE=active\nDISPLAY=1\nSESSIONS=2 1\n";
+        assert_eq!(extract_user_display_session(user_meta).as_deref(), Some("1"));
+        assert_eq!(extract_user_display_session("NAME=arch\nDISPLAY=\n"), None);
+
         let ssh_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n";
         assert!(!session_is_local_active_graphical(ssh_session, 1000));
+        assert!(!session_is_local_user_manager(ssh_session, 1000));
 
         let vt_tty = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=tty\nCLASS=user\n";
         assert!(!session_is_local_active_graphical(vt_tty, 1000));
+        assert!(!session_is_local_user_manager(vt_tty, 1000));
     }
 
     #[test]

@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AGENT_EXE="/usr/bin/rootgate-agent"
+PAM_MODULE="/usr/lib/security/pam_rootgate.so"
+UNIT_NAME="rootgate-agent.service"
+SUDOERS_TEMPLATE="/usr/share/rootgate/10-rootgate.sudoers"
+SUDOERS_TARGET="/etc/sudoers.d/10-rootgate"
+BEGIN_MARKER="# BEGIN rootgate managed"
+END_MARKER="# END rootgate managed"
+
+_ACTIVE_TMP=""
+cleanup_tmp() {
+  if [[ -n "${_ACTIVE_TMP:-}" ]]; then
+    rm -f "$_ACTIVE_TMP"
+  fi
+}
+trap cleanup_tmp EXIT
+
+usage() {
+  cat <<'EOF'
+rootgate-setup — configure PAM, sudo timestamp, and systemd user autostart for rootgate
+
+USAGE:
+  sudo rootgate-setup enable [OPTIONS]
+  sudo rootgate-setup disable
+  rootgate-setup status
+
+OPTIONS (for enable):
+  --group <NAME>         Unix group allowed passwordless Allow/Deny consent (default: wheel)
+  --no-polkit            Do not modify /etc/pam.d/polkit-1
+  --no-sudo              Do not modify /etc/pam.d/sudo or /etc/sudoers.d/10-rootgate
+  --no-global-timestamp  Do not install /etc/sudoers.d/10-rootgate (keep per-TTY sudo timestamp)
+  --no-systemd           Do not enable rootgate-agent.service globally
+  --debug                Enable pam_rootgate debug logging
+  -h, --help             Show this help
+EOF
+}
+
+require_root() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    echo "rootgate-setup: must be run as root" >&2
+    exit 1
+  fi
+}
+
+validate_group() {
+  local grp="$1"
+  if [[ ! "$grp" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "rootgate-setup: invalid group name: $grp" >&2
+    exit 2
+  fi
+}
+
+files_identical() {
+  local a="$1"
+  local b="$2"
+  local ha hb
+  ha="$(sha256sum "$a" | awk '{print $1}')"
+  hb="$(sha256sum "$b" | awk '{print $1}')"
+  [[ "$ha" == "$hb" ]]
+}
+
+# Strip any existing managed block from stdin, failing closed if markers are unbalanced.
+strip_managed_block() {
+  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin {
+      if (skip) {
+        print "rootgate-setup: unbalanced nested BEGIN marker" > "/dev/stderr"
+        exit 1
+      }
+      skip = 1
+      next
+    }
+    $0 == end {
+      if (!skip) {
+        print "rootgate-setup: stray END marker without BEGIN" > "/dev/stderr"
+        exit 1
+      }
+      skip = 0
+      next
+    }
+    !skip { print }
+    END {
+      if (skip) {
+        print "rootgate-setup: unbalanced BEGIN marker without END; refusing to modify PAM file" > "/dev/stderr"
+        exit 1
+      }
+    }
+  '
+}
+
+# Atomically install or update the rootgate managed block right after #%PAM-1.0.
+upsert_pam_file() {
+  local target="$1"
+  local vendor="$2"
+  local pam_line="$3"
+  local create_fallback="$4"
+
+  local src=""
+  if [[ -f "$target" ]]; then
+    src="$target"
+  elif [[ -n "$vendor" && -f "$vendor" ]]; then
+    src="$vendor"
+  elif [[ "$create_fallback" == "yes" ]]; then
+    src=""
+  else
+    echo "rootgate-setup: skipping $target (file not present)" >&2
+    return 0
+  fi
+
+  local dir
+  dir="$(dirname "$target")"
+  mkdir -p "$dir"
+  local tmp
+  tmp="$(mktemp "$dir/.rootgate.tmp.XXXXXX")"
+  _ACTIVE_TMP="$tmp"
+
+  if [[ -n "$src" ]]; then
+    strip_managed_block < "$src" | awk -v begin="$BEGIN_MARKER" -v line="$pam_line" -v end="$END_MARKER" '
+      BEGIN { inserted = 0 }
+      NR == 1 && /^#%PAM-1\.0/ {
+        print
+        print begin
+        print line
+        print end
+        inserted = 1
+        next
+      }
+      {
+        if (!inserted) {
+          print begin
+          print line
+          print end
+          inserted = 1
+        }
+        print
+      }
+      END {
+        if (!inserted) {
+          print "#%PAM-1.0"
+          print begin
+          print line
+          print end
+        }
+      }
+    ' > "$tmp"
+  else
+    cat > "$tmp" <<EOF
+#%PAM-1.0
+${BEGIN_MARKER}
+${pam_line}
+${END_MARKER}
+auth       include      system-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth
+EOF
+  fi
+
+  chmod 0644 "$tmp"
+  chown 0:0 "$tmp"
+  mv -f "$tmp" "$target"
+  _ACTIVE_TMP=""
+}
+
+remove_pam_block() {
+  local target="$1"
+  local vendor="$2"
+
+  if [[ ! -f "$target" ]]; then
+    return 0
+  fi
+  if ! grep -Fqx "$BEGIN_MARKER" "$target" && ! grep -Fqx "$END_MARKER" "$target"; then
+    return 0
+  fi
+
+  local dir
+  dir="$(dirname "$target")"
+  local tmp
+  tmp="$(mktemp "$dir/.rootgate.tmp.XXXXXX")"
+  _ACTIVE_TMP="$tmp"
+
+  strip_managed_block < "$target" > "$tmp"
+  chmod 0644 "$tmp"
+  chown 0:0 "$tmp"
+  mv -f "$tmp" "$target"
+  _ACTIVE_TMP=""
+
+  if [[ -n "$vendor" && -f "$vendor" ]] && files_identical "$target" "$vendor"; then
+    rm -f "$target"
+  fi
+}
+
+install_sudoers_dropin() {
+  if [[ ! -f "$SUDOERS_TEMPLATE" ]] || [[ ! -d /etc/sudoers.d ]]; then
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp "/etc/sudoers.d/.rootgate.tmp.XXXXXX")"
+  _ACTIVE_TMP="$tmp"
+  cat "$SUDOERS_TEMPLATE" > "$tmp"
+  chmod 0440 "$tmp"
+  chown 0:0 "$tmp"
+  if command -v visudo >/dev/null 2>&1; then
+    visudo -cqf "$tmp"
+  fi
+  mv -f "$tmp" "$SUDOERS_TARGET"
+  _ACTIVE_TMP=""
+}
+
+remove_sudoers_dropin() {
+  if [[ -f "$SUDOERS_TARGET" ]]; then
+    rm -f "$SUDOERS_TARGET"
+  fi
+}
+
+cmd_enable() {
+  require_root
+
+  local group="wheel"
+  local do_polkit="yes"
+  local do_sudo="yes"
+  local do_global_ts="yes"
+  local do_systemd="yes"
+  local debug_opt=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --group)
+        [[ $# -ge 2 ]] || { echo "rootgate-setup: --group requires a value" >&2; exit 2; }
+        group="$2"
+        shift 2
+        ;;
+      --no-polkit)
+        do_polkit="no"
+        shift
+        ;;
+      --no-sudo)
+        do_sudo="no"
+        do_global_ts="no"
+        shift
+        ;;
+      --no-global-timestamp)
+        do_global_ts="no"
+        shift
+        ;;
+      --no-systemd)
+        do_systemd="no"
+        shift
+        ;;
+      --debug)
+        debug_opt=" debug"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "rootgate-setup: unknown option: $1" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  validate_group "$group"
+
+  if [[ "$do_polkit" == "yes" ]]; then
+    upsert_pam_file \
+      "/etc/pam.d/polkit-1" \
+      "/usr/lib/pam.d/polkit-1" \
+      "-auth      sufficient   pam_rootgate.so mode=conv agent_exe=${AGENT_EXE} group=${group} service=polkit-1 cgroup_suffix=/${UNIT_NAME}${debug_opt}" \
+      "yes"
+  else
+    remove_pam_block "/etc/pam.d/polkit-1" "/usr/lib/pam.d/polkit-1"
+  fi
+
+  if [[ "$do_sudo" == "yes" ]]; then
+    upsert_pam_file \
+      "/etc/pam.d/sudo" \
+      "/usr/lib/pam.d/sudo" \
+      "-auth      [success=done maxtries=die default=ignore] pam_rootgate.so mode=socket agent_exe=${AGENT_EXE} group=${group} service=sudo cgroup_suffix=/${UNIT_NAME}${debug_opt}" \
+      "no"
+  else
+    remove_pam_block "/etc/pam.d/sudo" "/usr/lib/pam.d/sudo"
+  fi
+
+  if [[ "$do_global_ts" == "yes" ]]; then
+    install_sudoers_dropin
+  else
+    remove_sudoers_dropin
+  fi
+
+  if [[ "$do_systemd" == "yes" ]] && command -v systemctl >/dev/null 2>&1; then
+    if [[ -f "/usr/lib/systemd/user/${UNIT_NAME}" ]]; then
+      systemctl --global enable "${UNIT_NAME}" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+cmd_disable() {
+  require_root
+  remove_pam_block "/etc/pam.d/polkit-1" "/usr/lib/pam.d/polkit-1"
+  remove_pam_block "/etc/pam.d/sudo" "/usr/lib/pam.d/sudo"
+  remove_sudoers_dropin
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --global disable "${UNIT_NAME}" >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_status() {
+  echo "rootgate status:"
+  if [[ -x "$AGENT_EXE" ]]; then
+    echo "  agent binary:     $AGENT_EXE (ok)"
+  else
+    echo "  agent binary:     MISSING ($AGENT_EXE)"
+  fi
+
+  if [[ -f "$PAM_MODULE" ]]; then
+    echo "  PAM module:       $PAM_MODULE (ok)"
+  else
+    echo "  PAM module:       MISSING ($PAM_MODULE)"
+  fi
+
+  if [[ -f /etc/pam.d/polkit-1 ]] && grep -Fq "pam_rootgate.so" /etc/pam.d/polkit-1; then
+    echo "  PAM polkit-1:     enabled (/etc/pam.d/polkit-1)"
+  else
+    echo "  PAM polkit-1:     not configured"
+  fi
+
+  if [[ -f /etc/pam.d/sudo ]] && grep -Fq "pam_rootgate.so" /etc/pam.d/sudo; then
+    echo "  PAM sudo:         enabled (/etc/pam.d/sudo)"
+  else
+    echo "  PAM sudo:         not configured"
+  fi
+
+  if [[ -f "$SUDOERS_TARGET" ]]; then
+    echo "  sudo timestamp:   $SUDOERS_TARGET (global 5m)"
+  else
+    echo "  sudo timestamp:   default (per-TTY)"
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    local global_state
+    global_state="$(systemctl --global is-enabled "${UNIT_NAME}" 2>/dev/null || true)"
+    echo "  systemd (global): ${global_state:-disabled}"
+    if [[ "$(id -u)" -ne 0 ]]; then
+      local user_state
+      user_state="$(systemctl --user is-active "${UNIT_NAME}" 2>/dev/null || true)"
+      echo "  systemd (user):   ${user_state:-inactive}"
+    fi
+  fi
+}
+
+case "${1:-}" in
+  enable)
+    shift
+    cmd_enable "$@"
+    ;;
+  disable)
+    shift
+    cmd_disable "$@"
+    ;;
+  status)
+    shift
+    cmd_status "$@"
+    ;;
+  -h|--help|"")
+    usage
+    exit 0
+    ;;
+  *)
+    echo "rootgate-setup: unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
