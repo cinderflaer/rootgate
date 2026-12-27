@@ -1,0 +1,170 @@
+namespace core
+
+// Pure Blood unit tests for D-Bus v1 binary wire codec.
+
+test "formats sasl external command with hex-encoded decimal uid" {
+    assert format_sasl_external(1000) == "AUTH EXTERNAL 31303030\r\n"
+    assert format_sasl_external(0) == "AUTH EXTERNAL 30\r\n"
+}
+
+test "round-trips hello, register_agent, and error replies" {
+    let hello = encode_hello(1)
+    let total = dbus_frame_total_len(hello.view_of()) catch { DbusError { .. } => {
+        assert false
+        return
+    } }
+    assert total == hello.len()
+
+    let msg = decode_message(hello.view_of()) catch { DbusError { .. } => {
+        assert false
+        return
+    } }
+    assert msg.msg_type == DBUS_MSG_METHOD_CALL
+    assert msg.serial == 1
+    assert msg.member == .Some("Hello")
+    assert msg.destination == .Some("org.freedesktop.DBus")
+
+    let reg = encode_register_agent(2, "c2", "en_US.UTF-8", POLKIT_AGENT_OBJECT_PATH)
+    let reg_msg = decode_message(reg.view_of()) catch { DbusError { .. } => {
+        assert false
+        return
+    } }
+    assert reg_msg.member == .Some("RegisterAuthenticationAgent")
+    assert reg_msg.signature == "(sa{sv})ss"
+
+    let err = encode_error_reply(3, 99, .Some(":1.42"), POLKIT_ERROR_CANCELLED, "Denied by user")
+    let err_msg = decode_message(err.view_of()) catch { DbusError { .. } => {
+        assert false
+        return
+    } }
+    assert err_msg.msg_type == DBUS_MSG_ERROR
+    assert err_msg.reply_serial == .Some(99)
+    assert err_msg.error_name == .Some(POLKIT_ERROR_CANCELLED)
+    let err_text = decode_single_string_body(err_msg) catch { DbusError { .. } => {
+        assert false
+        return
+    } }
+    assert err_text == "Denied by user"
+}
+
+test "decodes BeginAuthentication with details dict and unix-user identities" {
+    // Construct a synthetic BeginAuthentication body matching Polkit's wire layout:
+    // s(action_id) s(message) s(icon_name) a{ss}(details) s(cookie) a(sa{sv})(identities)
+    let body = std.bytes.Bytes.new()
+
+    // action_id = "org.freedesktop.policykit.exec"
+    let s1 = "org.freedesktop.policykit.exec"
+    body.push_u32_le(s1.len().to_u32())
+    body.push_str(s1)
+    body.push_byte(0)
+
+    // message = "Authentication is needed"
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    let s2 = "Authentication is needed"
+    body.push_u32_le(s2.len().to_u32())
+    body.push_str(s2)
+    body.push_byte(0)
+
+    // icon_name = ""
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    body.push_u32_le(0)
+    body.push_byte(0)
+
+    // a{ss}: {"command_line": "/usr/bin/gparted /dev/nvme0n1"}
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    let det_len_pos = body.len()
+    body.push_u32_le(0)
+    while body.len() % 8 != 0 { body.push_byte(0) }
+    let det_start = body.len()
+    let dk = "command_line"
+    body.push_u32_le(dk.len().to_u32())
+    body.push_str(dk)
+    body.push_byte(0)
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    let dv = "/usr/bin/gparted /dev/nvme0n1"
+    body.push_u32_le(dv.len().to_u32())
+    body.push_str(dv)
+    body.push_byte(0)
+    let det_len = (body.len() - det_start).to_u32()
+    let ds = body.slice_mut(det_len_pos, det_len_pos + 4)
+    ds[0] = (det_len & 0xff).to_u8()
+    ds[1] = ((det_len >> 8) & 0xff).to_u8()
+    ds[2] = ((det_len >> 16) & 0xff).to_u8()
+    ds[3] = ((det_len >> 24) & 0xff).to_u8()
+
+    // cookie = "cookie-123"
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    let ck = "cookie-123"
+    body.push_u32_le(ck.len().to_u32())
+    body.push_str(ck)
+    body.push_byte(0)
+
+    // a(sa{sv}): [("unix-user", {"uid": variant<u>(1000)})]
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    let id_len_pos = body.len()
+    body.push_u32_le(0)
+    while body.len() % 8 != 0 { body.push_byte(0) }
+    let id_start = body.len()
+
+    let kind = "unix-user"
+    body.push_u32_le(kind.len().to_u32())
+    body.push_str(kind)
+    body.push_byte(0)
+
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    let p_len_pos = body.len()
+    body.push_u32_le(0)
+    while body.len() % 8 != 0 { body.push_byte(0) }
+    let p_start = body.len()
+
+    let pk = "uid"
+    body.push_u32_le(pk.len().to_u32())
+    body.push_str(pk)
+    body.push_byte(0)
+    body.push_byte(1)
+    body.push_str("u")
+    body.push_byte(0)
+    while body.len() % 4 != 0 { body.push_byte(0) }
+    body.push_u32_le(1000)
+
+    let p_len = (body.len() - p_start).to_u32()
+    let ps = body.slice_mut(p_len_pos, p_len_pos + 4)
+    ps[0] = (p_len & 0xff).to_u8()
+    ps[1] = ((p_len >> 8) & 0xff).to_u8()
+    ps[2] = ((p_len >> 16) & 0xff).to_u8()
+    ps[3] = ((p_len >> 24) & 0xff).to_u8()
+
+    let id_len = (body.len() - id_start).to_u32()
+    let is_slice = body.slice_mut(id_len_pos, id_len_pos + 4)
+    is_slice[0] = (id_len & 0xff).to_u8()
+    is_slice[1] = ((id_len >> 8) & 0xff).to_u8()
+    is_slice[2] = ((id_len >> 16) & 0xff).to_u8()
+    is_slice[3] = ((id_len >> 24) & 0xff).to_u8()
+
+    let msg = DbusMessage {
+        little_endian: true,
+        msg_type: DBUS_MSG_METHOD_CALL,
+        flags: 0,
+        serial: 7,
+        path: .Some(POLKIT_AGENT_OBJECT_PATH),
+        interface: .Some(POLKIT_AGENT_INTERFACE),
+        member: .Some("BeginAuthentication"),
+        error_name: .None,
+        reply_serial: .None,
+        destination: .None,
+        sender: .Some(":1.2"),
+        signature: "sssssa(sa{sv})",
+        body: std.bytes.Bytes.into_vec(move body),
+    }
+
+    let call = decode_begin_authentication(msg) catch { DbusError { .. } => {
+        assert false
+        return
+    } }
+    assert call.action_id == "org.freedesktop.policykit.exec"
+    assert call.message == "Authentication is needed"
+    assert call.cookie == "cookie-123"
+    assert extract_command_summary(call.details) == .Some("/usr/bin/gparted /dev/nvme0n1")
+    assert call.unix_user_uids.len() == 1
+    assert call.unix_user_uids[0] == 1000
+}

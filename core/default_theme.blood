@@ -1,0 +1,201 @@
+namespace core
+
+// Bundled default GTK4 CSS stylesheet (identical to themes/default.css).
+
+pub const BUNDLED_DEFAULT_CSS: str = """
+/* Default GTK4 theme for rootgate UAC overlay.
+ * Copy to ~/.config/rootgate/theme.css to customize — changes hot-reload on every prompt.
+ *
+ * Tip for Hyprland frosted-glass backdrop:
+ *   layerrule = blur, rootgate
+ *   layerrule = ignorealpha 0.2, rootgate
+ */
+
+window.rootgate-backdrop {
+    background-color: rgba(12, 11, 10, 0.72);
+    background-image: none;
+    box-shadow: none;
+}
+
+window.rootgate-card-layer {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}
+
+.rootgate-card {
+    background-color: #1b1a19;
+    background-image: none;
+    color: #ece9e1;
+    border: 1px solid #353330;
+    border-radius: 8px;
+    padding: 20px 22px 18px 22px;
+    min-width: 470px;
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.65);
+}
+
+.rootgate-accent-bar {
+    background-color: #d97757;
+    background-image: none;
+    border-radius: 2px;
+    min-width: 3px;
+    margin: 2px 0;
+}
+
+.rootgate-badge {
+    color: #d97757;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+}
+
+.rootgate-title {
+    color: #f3f0e8;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+.rootgate-message {
+    color: #9e998f;
+    font-size: 12.5px;
+}
+
+scrolledwindow.rootgate-scroll,
+scrolledwindow.rootgate-scroll viewport {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+
+.rootgate-details {
+    background-color: #131211;
+    background-image: none;
+    border: 1px solid #2b2926;
+    border-radius: 6px;
+    padding: 10px 14px;
+}
+
+.rootgate-meta-row {
+    padding: 3px 0;
+}
+
+.rootgate-meta-key {
+    color: #78736b;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    min-width: 68px;
+}
+
+.rootgate-meta-val {
+    color: #dedad0;
+    font-size: 12px;
+}
+
+.rootgate-command {
+    font-family: monospace;
+    font-size: 12px;
+    color: #e8a489;
+}
+
+.rootgate-password-box {
+    margin-top: 2px;
+}
+
+entry.rootgate-password-entry,
+passwordentry.rootgate-password-entry,
+.rootgate-password-entry {
+    background-color: #131211;
+    background-image: none;
+    color: #f3f0e8;
+    border: 1px solid #3c3935;
+    border-radius: 5px;
+    padding: 6px 10px;
+    box-shadow: none;
+    caret-color: #d97757;
+}
+
+.rootgate-password-entry:focus-within {
+    border-color: #d97757;
+}
+
+.rootgate-status {
+    color: #a9a49a;
+    font-size: 12px;
+}
+
+.rootgate-error {
+    color: #e5736b;
+    font-weight: 600;
+}
+
+separator.rootgate-divider {
+    background-color: #292724;
+    background-image: none;
+    min-height: 1px;
+    margin-top: 2px;
+}
+
+.rootgate-hint {
+    color: #6e6962;
+    font-size: 11px;
+}
+
+button.rootgate-deny,
+button.rootgate-allow {
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
+    border-radius: 5px;
+    padding: 7px 18px;
+    font-size: 12.5px;
+    font-weight: 600;
+    min-width: 84px;
+    transition: background-color 90ms ease, border-color 90ms ease;
+}
+
+button.rootgate-deny {
+    background-color: #252422;
+    color: #dcd8cf;
+    border: 1px solid #3c3935;
+}
+
+button.rootgate-deny:hover {
+    background-color: #302e2b;
+    border-color: #524d47;
+    color: #f3f0e8;
+}
+
+button.rootgate-deny:active {
+    background-color: #1e1d1b;
+}
+
+button.rootgate-deny:focus-visible {
+    border-color: #78736b;
+}
+
+button.rootgate-allow {
+    background-color: #d97757;
+    color: #151413;
+    border: 1px solid #e28667;
+    font-weight: 700;
+}
+
+button.rootgate-allow:hover {
+    background-color: #e48768;
+    border-color: #ec9a7f;
+    color: #11100f;
+}
+
+button.rootgate-allow:active {
+    background-color: #c6684a;
+}
+
+button.rootgate-allow:disabled {
+    background-color: #4f352c;
+    border-color: #4f352c;
+    color: #9e8a82;
+}
+"""

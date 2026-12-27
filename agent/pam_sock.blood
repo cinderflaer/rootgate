@@ -1,0 +1,200 @@
+namespace agent
+
+// Blood PAM Unix socket server (/run/user/<uid>/rootgate/pam.sock).
+// Enforces 0700 dir, flock(pam.lock), 0600 socket, root-only SO_PEERCRED (uid == 0),
+// max 16 concurrent clients, and live peer EOF detection (Ctrl+C -> CancelAuth).
+
+priv fn pam_client_run(fd: i32, cookie_num: u64, shutdown_fd: i32) needs { AgentSys } {
+    defer {
+        AgentSys.close_fd(fd)
+    }
+
+    let raw = std.bytes.Bytes.new()
+    let line_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let deadline_ms = AgentSys.monotonic_ms() + 5000
+    let read_ok = loop {
+        let now_ms = AgentSys.monotonic_ms()
+        if now_ms >= deadline_ms {
+            break false
+        }
+        let rem_ms = (deadline_ms - now_ms).to_i32()
+        let n = AgentSys.read_line(fd, mut line_buf.items.slice_mut(0, 1024), rem_ms)
+        if n < 0 {
+            break false
+        }
+        if n == 0 {
+            break true
+        }
+        let un = n.to_u64()
+        if raw.len() + un > core.MAX_PAM_SOCKET_REQUEST_BYTES {
+            break false
+        }
+        raw.push_bytes(line_buf.view_of()[0..un])
+        let line_s = core.decode_utf8_lossy(line_buf.view_of()[0..un])
+        if line_s.trim().is_empty() {
+            break true
+        }
+    }
+    AgentSys.volatile_zero(mut line_buf.items.slice_mut(0, 1024))
+    if !read_ok {
+        zero_bytes(mut raw)
+        return
+    }
+
+    let raw_str = raw.to_str() catch {
+        std.Malformed { .. } => {
+            zero_bytes(mut raw)
+            return
+        }
+    }
+    zero_bytes(mut raw)
+
+    let parsed = core.parse_pam_socket_request(raw_str) catch {
+        core.PamSockParseError { .. } => return
+    }
+
+    let num_s: str = ""
+    std.text.push_u64(mut num_s, cookie_num)
+    let cookie = "pam:${num_s}"
+    let message = if parsed.service == "sudo" {
+        "A terminal command requested administrator privileges."
+    } else {
+        "PAM service '${parsed.service}' requested administrator privileges."
+    }
+
+    let req = core.AuthRequest {
+        kind: core.AuthKind.DirectPam { service: parsed.service.clone() },
+        action_id: "pam.${parsed.service}",
+        message: message,
+        command: parsed.command,
+        cookie: cookie.clone(),
+        target_user: parsed.user.clone(),
+    }
+
+    let ticket_id = AgentSys.ticket_create()
+    if ticket_id == 0 {
+        return
+    }
+    defer {
+        AgentSys.ticket_free(ticket_id)
+    }
+
+    push_begin_auth(ticket_id, req)
+
+    let reason_buf: Vec<u8> = Vec.filled(256, 0u8)
+    let rlen: i64 = 0
+    let outcome = AgentSys.ticket_wait(
+        ticket_id,
+        fd,
+        shutdown_fd,
+        mut reason_buf.items.slice_mut(0, 256),
+        mut rlen,
+    )
+
+    if outcome == DECISION_APPROVED {
+        let reply = std.bytes.Bytes.with_capacity(core.CONSENT_RESPONSE_PREFIX.len() + parsed.nonce.len() + 1)
+        reply.push_str(core.CONSENT_RESPONSE_PREFIX)
+        reply.push_str(parsed.nonce)
+        reply.push_byte(0x0a)
+        let _ = AgentSys.write_all(fd, reply.view_of())
+        zero_bytes(mut reply)
+    } else if outcome == DECISION_USER_DENIED {
+        let denied = std.bytes.of_str("${core.SOCKET_DENIED_RESPONSE}\n")
+        let _ = AgentSys.write_all(fd, denied.view_of())
+    } else if outcome == WAIT_PEER_EOF {
+        push_cancel_auth(cookie)
+    }
+}
+
+priv fn pam_sock_server_run(runtime_dir: str, shutdown_fd: i32, require_root_peer: bool) -> i32 needs { AgentSys } {
+    let rg_dir = "${runtime_dir}/rootgate"
+    let lock_path = "${rg_dir}/pam.lock"
+    let sock_path = "${rg_dir}/pam.sock"
+
+    let dir_b = std.bytes.of_str(rg_dir)
+    let lock_b = std.bytes.of_str(lock_path)
+    let sock_b = std.bytes.of_str(sock_path)
+    let lock_fd: i32 = -1
+    let listen_fd = AgentSys.bind_pam_socket(
+        dir_b.view_of(),
+        lock_b.view_of(),
+        sock_b.view_of(),
+        mut lock_fd,
+    )
+    if listen_fd < 0 {
+        if listen_fd == -6 {
+            eprint_line("rootgate-agent: another rootgate-agent instance already owns pam.sock")
+        } else {
+            eprint_line("rootgate-agent: failed to bind ${sock_path}")
+        }
+        push_quit(1)
+        return 1
+    }
+    defer {
+        AgentSys.cleanup_pam_socket(sock_b.view_of(), listen_fd, lock_fd)
+    }
+
+    eprint_line("rootgate-agent: listening for PAM consent requests at ${sock_path}")
+
+    let next_cookie: u64 = 1
+    let workers: Vec<u64> = []
+    let dummy_res: Vec<u8> = Vec.filled(8, 0u8)
+    let dummy_len: i64 = 0
+    defer {
+        for i in 0..workers.len() {
+            let _ = AgentSys.thread_join(workers[i], mut dummy_res.items.slice_mut(0, 8), mut dummy_len)
+        }
+    }
+
+    let empty: Vec<u8> = []
+    loop {
+        let peer_uid: u32 = 0
+        let cfd = AgentSys.unix_accept(listen_fd, shutdown_fd, mut peer_uid)
+        if cfd == -2 {
+            break
+        }
+        if cfd < 0 {
+            continue
+        }
+        if require_root_peer && peer_uid != 0 {
+            AgentSys.close_fd(cfd)
+            continue
+        }
+
+        let still_running: Vec<u64> = []
+        for i in 0..workers.len() {
+            let h = workers[i]
+            if AgentSys.thread_is_done(h) != 0 {
+                let _ = AgentSys.thread_join(h, mut dummy_res.items.slice_mut(0, 8), mut dummy_len)
+            } else {
+                still_running.push(h)
+            }
+        }
+        workers = still_running
+
+        if workers.len() >= core.MAX_CONCURRENT_PAM_CLIENTS {
+            AgentSys.close_fd(cfd)
+            continue
+        }
+
+        let cid = next_cookie
+        next_cookie += 1
+        let h = AgentSys.thread_spawn(
+            THREAD_PAM_CLIENT,
+            cid,
+            0,
+            cfd,
+            shutdown_fd,
+            empty.view_of(),
+            empty.view_of(),
+            empty.view_of(),
+            empty.view_of(),
+        )
+        if h == 0 {
+            AgentSys.close_fd(cfd)
+        } else {
+            workers.push(h)
+        }
+    }
+    0
+}

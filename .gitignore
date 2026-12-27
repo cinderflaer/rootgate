@@ -1,6 +1,8 @@
-/target
-/result
-/result-*
-/.direnv
-*.swp
-*~
+/build/
+/target/
+*.so
+*.o
+*.a
+.blood/
+result
+result-*

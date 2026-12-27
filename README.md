@@ -1,34 +1,48 @@
-# rootgate
+# rootgate (Blood `v0.0.24` port)
 
-A stylizable, Windows-UAC-style system-wide Polkit authentication agent for Linux/Wayland.
+A stylizable, Windows-UAC-style system-wide Polkit and `sudo` elevation agent for Linux/Wayland — ported to **Blood `v0.0.24`** on the `blood-port` branch (keeping the original Rust implementation on `main`).
 
-Instead of typing a root/sudo password on every elevation, `rootgate` intercepts system Polkit requests (`pkexec`, `gparted`, `virt-manager`, `systemctl`, or any custom app wrapped with `pkexec`) and presents a full-screen dimmed Wayland overlay (`wlr-layer-shell` + GTK4 CSS) with **Allow / Deny** consent.
+Instead of typing a root/sudo password on every elevation, `rootgate` intercepts system Polkit requests (`pkexec`, `gparted`, `virt-manager`, `systemctl`, or any custom app wrapped with `pkexec`) and `sudo` requests, presenting a full-screen dimmed Wayland overlay (`wlr-layer-shell` + GTK4 CSS) with **Allow / Deny** consent.
 
-## Architecture
+## Architecture (Blood Workspace)
 
-- **`crates/rootgate-agent`** — Unprivileged desktop daemon started automatically via `systemd --user` (`graphical-session.target`). Exports `org.freedesktop.PolicyKit1.AuthenticationAgent` on the system D-Bus, renders the CSS-stylizable GTK4 + `gtk4-layer-shell` multi-monitor overlay, and talks to Polkit's `/run/polkit/agent-helper.socket` (with fallback to legacy setuid `polkit-agent-helper-1`).
-- **`crates/pam-rootgate`** — Minimal PAM module (`pam_rootgate.so`) installed ahead of `pam_unix.so` in `/etc/pam.d/polkit-1` (`sufficient`). Verifies:
-  1. Allowed PAM service (`polkit-1` by default).
-  2. Kernel-authenticated peer process (`SO_PEERCRED` on the Polkit socket FD, or `getppid()` on legacy pipes) pinned via an `O_DIRECTORY` `/proc/<pid>` fd to prevent PID-reuse TOCTOU.
-  3. Exact inode + canonical path match against a root-owned, non-writable `agent_exe` binary, plus systemd unit cgroup pinning (`cgroup_suffix=/rootgate-agent.service`).
-  4. Process integrity before and after the challenge (`TracerPid == 0`, UID match, strict environment checks blocking `LD_PRELOAD`/`LD_AUDIT`/`DBUS_SYSTEM_BUS_ADDRESS`/untrusted library paths and enforcing `GDK_BACKEND=wayland`).
-  5. Caller membership in the configured admin group (default `wheel`) and valid target user (`self` or `root`).
-  6. Per-call 192-bit CSPRNG nonce challenge-response (`ROOTGATE_CONSENT_V1:<nonce>` -> `CONSENT_OK:<nonce>`) compared in constant time with volatile secret zeroization.
-  Any failure returns `PAM_IGNORE`, falling back seamlessly to standard password authentication inside the same stylizable UI.
+- **`core/`** — 100% Pure Blood (`caps: []`, zero FFI, zero unsafe):
+  - `pam_verify.blood`: PAM option parser (`PamConfig`), constant-time equality, hex encoding, `/proc/<pid>/environ` sanitizer, `/proc/<pid>/status` UID/tracer checks, systemd cgroup & logind session verification (`TYPE=wayland|x11`, `CLASS=manager`, `DISPLAY=`), `argv[0]`-spoof-resistant cmdline formatting, and binary ownership/mode checks.
+  - `helper_proto.blood`: Polkit agent-helper protocol line parser, `\xHH`/`\\`/`\n`/`\t` unescaper, 16–128 char lowercase hex nonce validator, and command detail extractor.
+  - `pam_sock_proto.blood`: `ROOTGATE_PAM_V1` Unix socket protocol parser/formatter.
+  - `dbus_wire.blood`: Pure Blood D-Bus v1 binary wire encoder/decoder + SASL `EXTERNAL` framing (`Hello`, `login1.Manager.GetUser`, `Properties.Get("Display")`, `RegisterAuthenticationAgent`, `UnregisterAuthenticationAgent`, `BeginAuthentication`, `CancelAuthentication`, `Ping`, `Introspect`).
+  - `prompt_state.blood`: Pure Blood elevation scheduler supporting FIFO queueing (cap 16), live stacking of concurrent same-service/user `sudo` prompts onto one card, and the 1500ms post-Allow burst grace window.
+  - `cli.blood` & `default_theme.blood`: CLI parser (`--theme`, `--guard-ms`, `--demo`, `--demo-password`, `-V`, `-h`) and bundled `themes/default.css`.
+- **`pam_rootgate/`** — Blood `--emit cdylib` (`pam_rootgate.so`, ~238 KiB) exporting `pam_sm_authenticate` and `pam_sm_setcred` with a fail-closed C trampoline (maps Blood trap unwind `0` and all errors to `PAM_IGNORE = 25`), supporting both `mode=conv` (`/etc/pam.d/polkit-1`) and `mode=socket` (`/etc/pam.d/sudo`) with `O_DIRECTORY | O_NOFOLLOW` pinned `/proc/<pid>` and `/run/user/<uid>/rootgate/pam.sock` verification, 192-bit CSPRNG `getrandom()` nonces, constant-time checks, and volatile secret zeroization.
+- **`agent/`** — Blood executable (`rootgate-agent`, ~364 KiB):
+  - `polkit.blood`: System D-Bus Polkit authentication agent (`/dev/xenoo/Rootgate/AuthAgent`) over `/run/dbus/system_bus_socket`.
+  - `pam_sock.blood`: Root-only (`SO_PEERCRED uid == 0`) Unix socket server at `$XDG_RUNTIME_DIR/rootgate/pam.sock` guarded by `flock(pam.lock)` with live peer EOF (`Ctrl+C`) cancellation.
+  - `helper.blood`: Polkit helper client (`/run/polkit/agent-helper.socket` with legacy setuid `polkit-agent-helper-1` fallback) and thread-safe cancellation.
+  - `ui.blood` + `c/gtk_ui_shim.c`: Coordinator thread driving a thin, header-free GTK4 + `gtk4-layer-shell` overlay bridge on the GLib main thread with 100% `.rootgate-*` CSS selector compatibility and per-prompt `~/.config/rootgate/theme.css` hot-reload.
+- **`themes/default.css`** — Default GTK4 stylesheet (identical to `main`).
+- **`system.conf` & `system.lock`** — Zero-Nix reproducible [Vsection](https://github.com/cinderflaer/Vsection) workspace with Blood `0.0.24`, Clang 21, GTK4, `gtk4-layer-shell`, GLib, Wayland, and Linux-PAM.
 
-> **Security note:** Like Windows UAC consent prompts for administrator accounts, passwordless click-to-approve protects against accidental elevation and untrusted UI spoofing, while a fully compromised same-UID desktop session is not a hard root isolation boundary. Set `passwordlessConsent = false` (or use custom Polkit rules) whenever you want mandatory password authentication.
-- **`themes/default.css`** — Default GTK4 stylesheet. Copy to `~/.config/rootgate/theme.css` to customize; themes hot-reload automatically on every prompt.
-- **`nix/module.nix`** — NixOS module that enables `systemd.user.services.rootgate-agent` autostart and configures `/etc/pam.d/polkit-1` declaratively.
+## Build & Test with Vsection (Zero-Nix)
 
-## Preview & Theme Development
+```bash
+vsection up --name rootgate-dev --gui
+vsection exec rootgate-dev --cwd /work -- blood test --guard
+vsection exec rootgate-dev --cwd /work -- blood check
+vsection exec rootgate-dev --cwd /work -- blood lint
+vsection exec rootgate-dev --cwd /work -- blood build pam_rootgate --release --emit cdylib --rt-prefix rgpam -o build/pam_rootgate.so
+vsection exec rootgate-dev --cwd /work -- blood build agent.main --release -o build/rootgate-agent
+vsection exec rootgate-dev --cwd /work -- ./build/rootgate-agent --demo
+vsection down rootgate-dev
+```
 
-Preview the overlay immediately without root privileges:
+## Build with Nix DevShell
 
 ```bash
 nix develop
-cargo run -p rootgate-agent -- --demo
-# Or test a custom stylesheet live:
-cargo run -p rootgate-agent -- --demo --theme ~/.config/rootgate/theme.css
+blood test --guard && blood check && blood lint
+blood build pam_rootgate --release --emit cdylib --rt-prefix rgpam -o build/pam_rootgate.so
+blood build agent.main --release -o build/rootgate-agent
+./build/rootgate-agent --demo
 ```
 
 ### CSS Selectors
@@ -40,87 +54,9 @@ cargo run -p rootgate-agent -- --demo --theme ~/.config/rootgate/theme.css
 | `.rootgate-badge` | Top privilege badge label |
 | `.rootgate-title` | Main headline |
 | `.rootgate-message` | Polkit action message |
-| `.rootgate-details` | Metadata container (Action, Identity, Command) |
+| `.rootgate-details` | Metadata container (Action/Service, User, Command) |
 | `.rootgate-meta-key` / `.rootgate-meta-val` | Detail key/value labels |
 | `.rootgate-command` | Monospaced command/program label |
 | `.rootgate-password-box` / `.rootgate-password-entry` | Fallback password/text input (shown only if PAM prompts) |
 | `.rootgate-status` / `.rootgate-error` | Inline status and error feedback |
 | `button.rootgate-allow` / `button.rootgate-deny` | Action buttons |
-
-## Arch Linux (AUR — Automatic Setup)
-
-Install `rootgate` from the AUR with your preferred helper (`yay`, `paru`, or `makepkg`):
-
-```bash
-yay -S rootgate
-# or
-paru -S rootgate
-```
-
-The package automatically:
-
-- Installs `/usr/bin/rootgate-agent`, `/usr/lib/security/pam_rootgate.so`, and `/usr/lib/systemd/user/rootgate-agent.service`
-- Configures `/etc/pam.d/polkit-1` and `/etc/pam.d/sudo` with `pam_rootgate.so` (cleanly falling back to password authentication over SSH, TTY, or whenever the agent is stopped)
-- Installs a 5-minute global sudo timestamp in `/etc/sudoers.d/10-rootgate`
-- Enables `rootgate-agent.service` globally for `graphical-session.target`
-
-Disable any conflicting Polkit agent (`hyprpolkitagent`, `polkit-kde-agent`, `polkit-gnome`, etc.), then start the agent immediately (or log out and back in):
-
-```bash
-systemctl --user enable --now rootgate-agent.service
-```
-
-Inspect, customize, or disable PAM/systemd integration at any time using `rootgate-setup`:
-
-```bash
-rootgate-setup status
-sudo rootgate-setup enable --group wheel     # or --no-sudo / --no-polkit / --debug
-sudo rootgate-setup disable
-```
-
-Uninstalling the package (`pacman -R rootgate`) cleanly removes all managed PAM entries and disables the global systemd user unit.
-
-## NixOS Installation (Autostart + Passwordless Consent)
-
-Add `rootgate` to your NixOS flake inputs and enable the module:
-
-```nix
-{
-  inputs.rootgate.url = "github:cinderflaer/rootgate";
-
-  outputs = { nixpkgs, rootgate, ... }: {
-    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
-      modules = [
-        rootgate.nixosModules.default
-        {
-          services.rootgate = {
-            enable = true;
-            passwordlessConsent = true;
-            sudoConsent = true;
-            sudoGlobalTimestamp = true; # share 5-min sudo approval across terminals/subshells
-            sudoTimestampTimeout = 5;
-            allowedGroup = "wheel";
-            guardMs = 300;
-            # themeFile = ./my-uac-theme.css; # optional; defaults to ~/.config/rootgate/theme.css
-          };
-        }
-      ];
-    };
-  };
-}
-```
-
-Disable any conflicting Polkit authentication agent (`polkit-kde-agent`, `polkit-gnome`, `hyprpolkitagent`, etc.) so `rootgate-agent` owns your session's Polkit registration.
-
-## Making Any App Always Start As Root
-
-Point its `.desktop` file to `pkexec`:
-
-```ini
-[Desktop Entry]
-Name=My Root App
-Exec=pkexec /path/to/my-root-app
-Type=Application
-```
-
-Clicking the app launches it through Polkit, pops up your styled `rootgate` overlay automatically, and starts it as `root` once you click **Allow**.

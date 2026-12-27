@@ -1,0 +1,294 @@
+namespace agent
+
+// Blood Polkit helper session runner:
+// Primary: /run/polkit/agent-helper.socket
+// Fallback: legacy setuid polkit-agent-helper-1
+
+priv const SOCKET_HELPER_PATH: str = "/run/polkit/agent-helper.socket"
+
+priv struct HelperErr {
+    reason: str
+}
+
+priv struct HelperWorkerArg {
+    prompt_id: u64
+    cancel_id: u64
+    username: str
+    cookie: str
+    socket_override: Option<str>
+}
+
+priv fn find_legacy_helper() -> Option<str> needs { AgentSys } {
+    let candidates: Vec<str> = [
+        "/run/wrappers/bin/polkit-agent-helper-1",
+        "/usr/lib/polkit-1/polkit-agent-helper-1",
+        "/usr/libexec/polkit-1/polkit-agent-helper-1",
+        "/usr/lib/policykit-1/polkit-agent-helper-1",
+    ]
+    for i in 0..candidates.len() {
+        let pbytes = std.bytes.of_str(candidates[i])
+        if AgentSys.path_exists(pbytes.view_of()) != 0 {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn write_sanitized_line(fd: i32, raw: [u8]) -> i32 needs { AgentSys } {
+    let clean = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b != 0x0a && b != 0x0d {
+            clean.push_byte(b)
+        }
+    }
+    clean.push_byte(0x0a)
+    let rc = AgentSys.write_all(fd, clean.view_of())
+    zero_bytes(mut clean)
+    rc
+}
+
+priv fn run_helper_loop(
+    read_fd: i32,
+    write_fd: i32,
+    prompt_id: u64,
+    cancel_id: u64,
+) -> core.HelperOutcome needs { AgentSys } fails { HelperErr } {
+    let line_buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let last_error: Option<str> = .None
+    let empty: Vec<u8> = []
+
+    loop {
+        if AgentSys.cancel_is_set(cancel_id) != 0 {
+            return core.HelperOutcome.Cancelled
+        }
+        let n = AgentSys.read_line(read_fd, mut line_buf.items.slice_mut(0, 4096), -1)
+        if AgentSys.cancel_is_set(cancel_id) != 0 {
+            return core.HelperOutcome.Cancelled
+        }
+        if n < 0 {
+            fail HelperErr { reason: "error reading from polkit helper" }
+        }
+        if n == 0 {
+            let msg = if last_error is .Some(e) { e.clone() } else { "Polkit helper closed unexpectedly" }
+            return core.HelperOutcome.Failure(.Some(msg))
+        }
+
+        let line = core.decode_utf8_lossy(line_buf.view_of()[0..n.to_u64()])
+        let .Some(ev) = core.parse_helper_line(line) else {
+            continue
+        }
+
+        match ev {
+            core.HelperEvent.ConsentChallenge(nonce) => {
+                if AgentSys.cancel_is_set(cancel_id) != 0 {
+                    return core.HelperOutcome.Cancelled
+                }
+                let resp = std.bytes.Bytes.with_capacity(core.CONSENT_RESPONSE_PREFIX.len() + nonce.len())
+                resp.push_str(core.CONSENT_RESPONSE_PREFIX)
+                resp.push_str(nonce)
+                let rc = write_sanitized_line(write_fd, resp.view_of())
+                zero_bytes(mut resp)
+                if rc != 0 {
+                    if AgentSys.cancel_is_set(cancel_id) != 0 {
+                        return core.HelperOutcome.Cancelled
+                    }
+                    fail HelperErr { reason: "failed to send consent response" }
+                }
+            }
+            core.HelperEvent.Prompt { message, echo } => {
+                let mb = std.bytes.of_str(message)
+                let ctag = (cancel_id & 0x7fffffff).to_i32()
+                AgentSys.ev_push_full(
+                    EV_HELPER_PROMPT,
+                    prompt_id,
+                    if echo { 1 } else { 0 },
+                    ctag,
+                    mb.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                )
+                let ans_buf: Vec<u8> = Vec.filled(4096, 0u8)
+                let alen = AgentSys.cancel_wait_prompt(cancel_id, mut ans_buf.items.slice_mut(0, 4096))
+                if alen < 0 || AgentSys.cancel_is_set(cancel_id) != 0 {
+                    AgentSys.volatile_zero(mut ans_buf.items.slice_mut(0, 4096))
+                    return core.HelperOutcome.Cancelled
+                }
+                let rc = write_sanitized_line(write_fd, ans_buf.view_of()[0..alen.to_u64()])
+                AgentSys.volatile_zero(mut ans_buf.items.slice_mut(0, 4096))
+                if rc != 0 {
+                    if AgentSys.cancel_is_set(cancel_id) != 0 {
+                        return core.HelperOutcome.Cancelled
+                    }
+                    fail HelperErr { reason: "failed to send PAM response" }
+                }
+            }
+            core.HelperEvent.Error(msg) => {
+                let mb = std.bytes.of_str(msg)
+                let ctag = (cancel_id & 0x7fffffff).to_i32()
+                AgentSys.ev_push_full(
+                    EV_HELPER_STATUS,
+                    prompt_id,
+                    1,
+                    ctag,
+                    mb.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                )
+                last_error = .Some(msg)
+            }
+            core.HelperEvent.Info(msg) => {
+                let mb = std.bytes.of_str(msg)
+                let ctag = (cancel_id & 0x7fffffff).to_i32()
+                AgentSys.ev_push_full(
+                    EV_HELPER_STATUS,
+                    prompt_id,
+                    0,
+                    ctag,
+                    mb.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                )
+            }
+            core.HelperEvent.Success => return core.HelperOutcome.Success
+            core.HelperEvent.Failure => return core.HelperOutcome.Failure(last_error)
+        }
+    }
+}
+
+priv fn run_helper_session_impl(arg: HelperWorkerArg) -> core.HelperOutcome needs { AgentSys } fails { HelperErr } {
+    if AgentSys.cancel_is_set(arg.cancel_id) != 0 {
+        return core.HelperOutcome.Cancelled
+    }
+    if arg.username.is_empty() || arg.username.contains("\n") || arg.username.contains("\r") {
+        fail HelperErr { reason: "invalid target username" }
+    }
+    if arg.cookie.is_empty() || arg.cookie.contains("\n") || arg.cookie.contains("\r") {
+        fail HelperErr { reason: "invalid polkit cookie" }
+    }
+
+    let sock_path = if arg.socket_override is .Some(p) { p.clone() } else { SOCKET_HELPER_PATH }
+    let sp_bytes = std.bytes.of_str(sock_path)
+
+    if AgentSys.path_exists(sp_bytes.view_of()) != 0 {
+        let fd = AgentSys.unix_connect(sp_bytes.view_of(), 120000, 10000)
+        if fd < 0 {
+            fail HelperErr { reason: "failed to connect to ${sock_path}" }
+        }
+        defer {
+            AgentSys.cancel_unbind_fd(arg.cancel_id)
+            AgentSys.shutdown_fd(fd)
+            AgentSys.close_fd(fd)
+        }
+        AgentSys.cancel_bind_fd(arg.cancel_id, fd)
+
+        let handshake = "${arg.username}\n${arg.cookie}\n"
+        let hb = std.bytes.of_str(handshake)
+        if AgentSys.write_all(fd, hb.view_of()) != 0 {
+            fail HelperErr { reason: "failed to send polkit socket handshake" }
+        }
+        return run_helper_loop(fd, fd, arg.prompt_id, arg.cancel_id)?
+    }
+
+    let .Some(helper_path) = find_legacy_helper() else {
+        fail HelperErr { reason: "neither ${SOCKET_HELPER_PATH} nor any polkit-agent-helper-1 binary was found" }
+    }
+
+    let hp_bytes = std.bytes.of_str(helper_path)
+    let u_bytes = std.bytes.of_str(arg.username)
+    let in_fd: i32 = -1
+    let out_fd: i32 = -1
+    let pid: i32 = -1
+    if AgentSys.spawn_helper(hp_bytes.view_of(), u_bytes.view_of(), mut in_fd, mut out_fd, mut pid) != 0 {
+        fail HelperErr { reason: "failed to spawn ${helper_path}" }
+    }
+    defer {
+        AgentSys.cancel_unbind_pid(arg.cancel_id)
+        AgentSys.close_fd(in_fd)
+        AgentSys.close_fd(out_fd)
+        AgentSys.kill_reap(pid)
+    }
+    AgentSys.cancel_bind_pid(arg.cancel_id, pid)
+
+    let cookie_line = "${arg.cookie}\n"
+    let cb = std.bytes.of_str(cookie_line)
+    if AgentSys.write_all(in_fd, cb.view_of()) != 0 {
+        fail HelperErr { reason: "failed to send cookie to ${helper_path}" }
+    }
+    run_helper_loop(out_fd, in_fd, arg.prompt_id, arg.cancel_id)?
+}
+
+priv fn helper_worker_run(arg: HelperWorkerArg) needs { AgentSys } {
+    let prompt_id = arg.prompt_id
+    let cancel_id = arg.cancel_id
+    let ctag = (cancel_id & 0x7fffffff).to_i32()
+    let empty: Vec<u8> = []
+    let outcome = run_helper_session_impl(arg) catch {
+        HelperErr { reason } => {
+            let rb = std.bytes.of_str(reason)
+            AgentSys.ev_push_full(
+                EV_HELPER_DONE,
+                prompt_id,
+                HELPER_RES_ERROR,
+                ctag,
+                rb.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+            )
+            AgentSys.cancel_free(cancel_id)
+            return
+        }
+    }
+    match outcome {
+        core.HelperOutcome.Success => {
+            AgentSys.ev_push_full(
+                EV_HELPER_DONE,
+                prompt_id,
+                HELPER_RES_SUCCESS,
+                ctag,
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+            )
+        }
+        core.HelperOutcome.Cancelled => {
+            AgentSys.ev_push_full(
+                EV_HELPER_DONE,
+                prompt_id,
+                HELPER_RES_CANCELLED,
+                ctag,
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+            )
+        }
+        core.HelperOutcome.Failure(reason_opt) => {
+            let msg = if reason_opt is .Some(m) { m } else { "Authentication failed" }
+            let mb = std.bytes.of_str(msg)
+            AgentSys.ev_push_full(
+                EV_HELPER_DONE,
+                prompt_id,
+                HELPER_RES_FAILURE,
+                ctag,
+                mb.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+            )
+        }
+    }
+    AgentSys.cancel_free(cancel_id)
+}

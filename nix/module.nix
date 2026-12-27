@@ -3,7 +3,7 @@ self:
 
 let
   cfg = config.services.rootgate;
-  defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  defaultPkg = (self.packages.${pkgs.stdenv.hostPlatform.system}.default or null);
   agentExecArgs =
     [
       "${cfg.package}/bin/rootgate-agent"
@@ -21,7 +21,7 @@ in
     enable = lib.mkEnableOption "rootgate stylizable Polkit UAC authentication agent";
 
     package = lib.mkOption {
-      type = lib.types.package;
+      type = lib.types.nullOr lib.types.package;
       default = defaultPkg;
       description = "The rootgate package providing rootgate-agent and pam_rootgate.so.";
     };
@@ -98,6 +98,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.package != null;
+        message = "services.rootgate.package must be set when using the Blood port flake without a nixpkgs Blood package";
+      }
+    ];
+
     security.polkit.enable = true;
 
     environment.systemPackages = [ cfg.package ];

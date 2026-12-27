@@ -1,0 +1,686 @@
+namespace core
+
+// Pure Blood verification logic for pam_rootgate (zero FFI, zero host caps).
+
+pub const CONSENT_CHALLENGE_PREFIX: str = "ROOTGATE_CONSENT_V1:"
+pub const CONSENT_RESPONSE_PREFIX: str = "CONSENT_OK:"
+pub const SOCKET_PROTOCOL_HEADER: str = "ROOTGATE_PAM_V1"
+pub const SOCKET_DENIED_RESPONSE: str = "DENIED"
+
+pub const MAX_ENVIRON_BYTES: u64 = 262144
+pub const MAX_STATUS_BYTES: u64 = 65536
+pub const MAX_CGROUP_BYTES: u64 = 16384
+pub const MAX_SESSION_BYTES: u64 = 16384
+
+@derive(Copy, Eq)
+pub enum AuthMode {
+    Conv
+    Socket
+}
+
+@derive(Eq)
+pub struct VerifyError {
+    pub reason: str
+}
+
+@derive(Copy, Eq)
+pub struct BinaryStat {
+    pub is_regular_file: bool
+    pub uid: u32
+    pub mode: u32
+}
+
+@derive(Eq)
+pub struct PamConfig {
+    pub mode: AuthMode
+    pub agent_exe: str
+    pub allowed_group: str
+    pub allowed_services: Vec<str>
+    pub cgroup_suffix: Option<str>
+    pub debug: bool
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0c || b == 0x0d
+}
+
+priv fn is_ascii_control(b: u8) -> bool {
+    b <= 0x1f || b == 0x7f
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30 && b <= 0x39
+}
+
+priv fn is_ascii_alnum_dash_under(b: u8) -> bool {
+    (b >= 0x30 && b <= 0x39)
+        || (b >= 0x41 && b <= 0x5a)
+        || (b >= 0x61 && b <= 0x7a)
+        || b == 0x2d
+        || b == 0x5f
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_whitespace(b) || is_ascii_control(b) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_invalid_token_chars(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_whitespace(b) || is_ascii_control(b) || b == 0x2f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_prefix_owned(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    let rest: view str = s[prefix.len()..]
+    .Some(rest.to_owned())
+}
+
+pub fn PamConfig.parse(args: [str]) -> PamConfig fails { VerifyError } {
+    let mode = AuthMode.Conv
+    let agent_exe: Option<str> = .None
+    let allowed_group: str = "wheel"
+    let allowed_services: Vec<str> = ["polkit-1"]
+    let cgroup_suffix: Option<str> = .None
+    let debug = false
+
+    for i in 0..args.len() {
+        let arg = args[i].trim()
+        if arg.is_empty() {
+            continue
+        }
+        if arg == "debug" {
+            debug = true
+        } else if strip_prefix_owned(arg, "mode=") is .Some(val) {
+            if val == "conv" {
+                mode = AuthMode.Conv
+            } else if val == "socket" {
+                mode = AuthMode.Socket
+            } else {
+                fail VerifyError { reason: "mode must be 'conv' or 'socket'" }
+            }
+        } else if strip_prefix_owned(arg, "agent_exe=") is .Some(val) {
+            if val.is_empty() || !val.starts_with("/") || has_whitespace_or_control(val) {
+                fail VerifyError { reason: "agent_exe must be an absolute path without whitespace" }
+            }
+            agent_exe = .Some(val)
+        } else if strip_prefix_owned(arg, "group=") is .Some(val) {
+            if has_invalid_token_chars(val) {
+                fail VerifyError { reason: "invalid group name" }
+            }
+            allowed_group = val
+        } else if strip_prefix_owned(arg, "service=") is .Some(val) {
+            let parts = val.split(",")
+            let parsed: Vec<str> = []
+            for j in 0..parts.len() {
+                let item = parts[j].trim()
+                if !item.is_empty() {
+                    if has_invalid_token_chars(item) {
+                        fail VerifyError { reason: "invalid service list" }
+                    }
+                    parsed.push(move item)
+                }
+            }
+            if parsed.is_empty() {
+                fail VerifyError { reason: "invalid service list" }
+            }
+            allowed_services = parsed
+        } else if strip_prefix_owned(arg, "cgroup_suffix=") is .Some(val) {
+            if val.is_empty() || !val.starts_with("/") || has_whitespace_or_control(val) {
+                fail VerifyError { reason: "invalid cgroup_suffix" }
+            }
+            cgroup_suffix = .Some(val)
+        } else {
+            fail VerifyError { reason: "unknown pam_rootgate option" }
+        }
+    }
+
+    let .Some(exe) = agent_exe else {
+        fail VerifyError { reason: "missing required agent_exe option" }
+    }
+
+    PamConfig {
+        mode: mode,
+        agent_exe: exe,
+        allowed_group: allowed_group,
+        allowed_services: allowed_services,
+        cgroup_suffix: cgroup_suffix,
+        debug: debug,
+    }
+}
+
+pub fn PamConfig.allows_service(cfg: PamConfig, service: str) -> bool {
+    for i in 0..cfg.allowed_services.len() {
+        if cfg.allowed_services[i] == service {
+            return true
+        }
+    }
+    false
+}
+
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+priv fn hex_char(nibble: u8) -> u8 {
+    if nibble < 10 {
+        0x30 + nibble
+    } else {
+        0x61 + (nibble - 10)
+    }
+}
+
+pub fn encode_hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex_char(b >> 4))
+        out.push_byte(hex_char(b & 0x0f))
+    }
+    out.to_str() catch { std.Malformed { .. } => {
+        assert false
+        "0"
+    } }
+}
+
+pub fn expected_response(nonce_hex: str) -> str {
+    "${CONSENT_RESPONSE_PREFIX}${nonce_hex}"
+}
+
+priv fn bytes_eq_str(slice: [u8], target: str) -> bool {
+    if slice.len() != target.len() {
+        return false
+    }
+    for i in 0..slice.len() {
+        if slice[i] != target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with_str(slice: [u8], prefix: str) -> bool {
+    if slice.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if slice[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_forbidden_env_var(key: [u8]) -> bool {
+    bytes_eq_str(key, "LD_PRELOAD")
+        || bytes_eq_str(key, "LD_AUDIT")
+        || bytes_eq_str(key, "GLIBC_TUNABLES")
+        || bytes_eq_str(key, "DBUS_SYSTEM_BUS_ADDRESS")
+        || bytes_eq_str(key, "GTK_MODULES")
+        || bytes_eq_str(key, "GTK4_MODULES")
+        || bytes_eq_str(key, "GTK_IM_MODULE_FILE")
+        || bytes_eq_str(key, "GCONV_PATH")
+        || bytes_eq_str(key, "HOSTALIASES")
+        || bytes_eq_str(key, "MESA_LOADER_DRIVER_OVERRIDE")
+}
+
+priv fn is_restricted_path_env_var(key: [u8]) -> bool {
+    bytes_eq_str(key, "LD_LIBRARY_PATH")
+        || bytes_eq_str(key, "GIO_EXTRA_MODULES")
+        || bytes_eq_str(key, "GIO_MODULE_DIR")
+        || bytes_eq_str(key, "GDK_PIXBUF_MODULE_FILE")
+        || bytes_eq_str(key, "GTK_PATH")
+        || bytes_eq_str(key, "VK_ICD_FILENAMES")
+        || bytes_eq_str(key, "VK_DRIVER_FILES")
+        || bytes_eq_str(key, "VK_LAYER_PATH")
+        || bytes_eq_str(key, "LIBGL_DRIVERS_PATH")
+}
+
+priv fn has_trusted_path_prefix(entry: [u8]) -> bool {
+    bytes_starts_with_str(entry, "/nix/store/")
+        || bytes_starts_with_str(entry, "/run/opengl-driver/")
+        || bytes_starts_with_str(entry, "/run/current-system/sw/")
+        || bytes_starts_with_str(entry, "/usr/lib/")
+        || bytes_starts_with_str(entry, "/usr/lib64/")
+        || bytes_starts_with_str(entry, "/usr/share/")
+        || bytes_starts_with_str(entry, "/lib/")
+        || bytes_starts_with_str(entry, "/lib64/")
+        || bytes_starts_with_str(entry, "/etc/vulkan/")
+}
+
+priv fn path_entry_is_trusted(entry: [u8]) -> bool {
+    if entry.is_empty() {
+        return false
+    }
+    // Reject ';' and any '..' path segment.
+    let seg_start: u64 = 0
+    for i in 0..=entry.len() {
+        let is_end = i == entry.len()
+        if !is_end && entry[i] == 0x3b {
+            return false
+        }
+        if is_end || entry[i] == 0x2f {
+            let seg_len = i - seg_start
+            if seg_len == 2 && entry[seg_start] == 0x2e && entry[seg_start + 1] == 0x2e {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    has_trusted_path_prefix(entry)
+}
+
+pub fn environ_is_clean(raw_environ: [u8]) -> bool {
+    let entry_start: u64 = 0
+    let len = raw_environ.len()
+
+    for i in 0..=len {
+        let at_end = i == len
+        if !at_end && raw_environ[i] != 0 {
+            continue
+        }
+        let entry = raw_environ[entry_start..i]
+        entry_start = i + 1
+        if entry.is_empty() {
+            continue
+        }
+
+        let eq_pos: Option<u64> = .None
+        for j in 0..entry.len() {
+            if entry[j] == 0x3d {
+                eq_pos = .Some(j)
+                break
+            }
+        }
+        let .Some(eq_idx) = eq_pos else {
+            continue
+        }
+        let key = entry[0..eq_idx]
+        let val = entry[eq_idx + 1..entry.len()]
+        if val.is_empty() {
+            continue
+        }
+
+        if is_forbidden_env_var(key) {
+            return false
+        }
+        if bytes_eq_str(key, "GDK_BACKEND") && !bytes_eq_str(val, "wayland") {
+            return false
+        }
+        if is_restricted_path_env_var(key) {
+            // glibc ld.so treats both ':' (0x3a) and ';' (0x3b) as separators.
+            let part_start: u64 = 0
+            for k in 0..=val.len() {
+                let p_end = k == val.len()
+                if p_end || val[k] == 0x3a || val[k] == 0x3b {
+                    let part = val[part_start..k]
+                    if !path_entry_is_trusted(part) {
+                        return false
+                    }
+                    part_start = k + 1
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn u32_to_decimal(n: u32) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, n.to_u64())
+    out
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_word = false
+    let start: u64 = 0
+    for i in 0..=s.len() {
+        let ws = if i == s.len() { true } else { is_ascii_whitespace(s.byte(i)) }
+        if !ws && !in_word {
+            start = i
+            in_word = true
+        } else if ws && in_word {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+            in_word = false
+        }
+    }
+    out
+}
+
+pub fn status_matches_uid_and_untraced(raw_status: str, expected_uid: u32) -> bool {
+    let tracer_ok = false
+    let uid_ok = false
+    let target = u32_to_decimal(expected_uid)
+    let lines = raw_status.lines()
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if strip_prefix_owned(line, "TracerPid:") is .Some(rest) {
+            tracer_ok = rest.trim() == "0"
+        } else if strip_prefix_owned(line, "Uid:") is .Some(rest) {
+            let cols = split_ascii_ws(rest)
+            if cols.len() >= 2 {
+                uid_ok = cols[0] == target && cols[1] == target
+            }
+        }
+    }
+    tracer_ok && uid_ok
+}
+
+priv fn cgroup_line_path(line: str) -> Option<str> {
+    let colons: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == 0x3a {
+            colons += 1
+            if colons == 2 {
+                let path: view str = line[i + 1..]
+                return .Some(path.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn cgroup_matches_suffix(raw_cgroup: str, required_suffix: str) -> bool {
+    let lines = raw_cgroup.lines()
+    for i in 0..lines.len() {
+        if cgroup_line_path(lines[i]) is .Some(path) {
+            if path.ends_with(required_suffix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn cgroup_belongs_to_user_manager(raw_cgroup: str, expected_uid: u32) -> bool {
+    let uid_s = u32_to_decimal(expected_uid)
+    let prefix = "/user.slice/user-${uid_s}.slice/user@${uid_s}.service/"
+    let lines = raw_cgroup.lines()
+    for i in 0..lines.len() {
+        if cgroup_line_path(lines[i]) is .Some(path) {
+            if path.starts_with(prefix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn session_is_local_active_graphical(raw_session: str, expected_uid: u32) -> bool {
+    let uid_ok = false
+    let remote_ok = false
+    let active_ok = false
+    let graphical_ok = false
+    let expected_uid_str = u32_to_decimal(expected_uid)
+    let lines = raw_session.lines()
+
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if strip_prefix_owned(trimmed, "UID=") is .Some(v) {
+            uid_ok = v == expected_uid_str
+        } else if strip_prefix_owned(trimmed, "REMOTE=") is .Some(v) {
+            remote_ok = v == "0" || v == "no"
+        } else if strip_prefix_owned(trimmed, "ACTIVE=") is .Some(v) {
+            if v == "1" || v == "yes" {
+                active_ok = true
+            }
+        } else if strip_prefix_owned(trimmed, "STATE=") is .Some(v) {
+            if v == "active" {
+                active_ok = true
+            }
+        } else if strip_prefix_owned(trimmed, "TYPE=") is .Some(v) {
+            graphical_ok = v == "wayland" || v == "x11"
+        }
+    }
+
+    uid_ok && remote_ok && active_ok && graphical_ok
+}
+
+pub fn session_is_local_user_manager(raw_session: str, expected_uid: u32) -> bool {
+    let uid_ok = false
+    let remote_ok = false
+    let manager_class = false
+    let expected_uid_str = u32_to_decimal(expected_uid)
+    let lines = raw_session.lines()
+
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if strip_prefix_owned(trimmed, "UID=") is .Some(v) {
+            uid_ok = v == expected_uid_str
+        } else if strip_prefix_owned(trimmed, "REMOTE=") is .Some(v) {
+            remote_ok = v == "0" || v == "no"
+        } else if strip_prefix_owned(trimmed, "CLASS=") is .Some(v) {
+            manager_class = v == "manager" || v == "manager-early"
+        }
+    }
+
+    uid_ok && remote_ok && manager_class
+}
+
+pub fn is_valid_session_id(sid: str) -> bool {
+    if sid.is_empty() {
+        return false
+    }
+    for i in 0..sid.len() {
+        if !is_ascii_alnum_dash_under(sid.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_audit_sid(sid: str) -> bool {
+    if sid.is_empty() || sid == "4294967295" {
+        return false
+    }
+    for i in 0..sid.len() {
+        if !is_ascii_digit(sid.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn extract_user_display_session(raw_user: str) -> Option<str> {
+    let lines = raw_user.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if strip_prefix_owned(trimmed, "DISPLAY=") is .Some(v) {
+            if is_valid_session_id(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+pub fn verify_binary_metadata(meta: BinaryStat) -> () fails { VerifyError } {
+    if !meta.is_regular_file {
+        fail VerifyError { reason: "agent_exe is not a regular file" }
+    }
+    if meta.uid != 0 {
+        fail VerifyError { reason: "agent_exe must be owned by root" }
+    }
+    if (meta.mode & 0o022) != 0 {
+        fail VerifyError { reason: "agent_exe must not be group- or world-writable" }
+    }
+}
+
+priv fn is_unicode_control(ch: u32) -> bool {
+    ch <= 0x1f || (ch >= 0x7f && ch <= 0x9f)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, ch: u32) {
+    if ch < 0x80 {
+        out.push_byte(ch.to_u8())
+    } else if ch < 0x800 {
+        out.push_byte((0xc0 | (ch >> 6)).to_u8())
+        out.push_byte((0x80 | (ch & 0x3f)).to_u8())
+    } else if ch < 0x10000 {
+        out.push_byte((0xe0 | (ch >> 12)).to_u8())
+        out.push_byte((0x80 | ((ch >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (ch & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (ch >> 18)).to_u8())
+        out.push_byte((0x80 | ((ch >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((ch >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (ch & 0x3f)).to_u8())
+    }
+}
+
+priv fn utf8_char_len(ch: u32) -> u64 {
+    if ch < 0x80 {
+        1
+    } else if ch < 0x800 {
+        2
+    } else if ch < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+pub fn sanitize_single_line(input: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if input.len() < max_len { input.len() } else { max_len })
+    let truncated = for ch in input.chars() {
+        let repl: u32 = if is_unicode_control(ch) { 0x20 } else { ch }
+        let need = utf8_char_len(repl)
+        if out.len() + need > max_len {
+            break true
+        }
+        push_utf8_scalar(mut out, repl)
+    } else {
+        false
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => {
+        assert false
+        "?"
+    } }
+    let trimmed = raw.trim()
+    if truncated {
+        "${trimmed} [truncated]"
+    } else {
+        trimmed
+    }
+}
+
+pub fn decode_utf8_lossy(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b0 = raw[i]
+        if b0 < 0x80 {
+            out.push_byte(b0)
+            i += 1
+        } else if (b0 & 0xe0) == 0xc0 && i + 1 < raw.len() {
+            let b1 = raw[i + 1]
+            if (b1 & 0xc0) == 0x80 && b0 >= 0xc2 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                i += 2
+            } else {
+                out.push_bytes([0xef, 0xbf, 0xbd])
+                i += 1
+            }
+        } else if (b0 & 0xf0) == 0xe0 && i + 2 < raw.len() {
+            let b1 = raw[i + 1]
+            let b2 = raw[i + 2]
+            let valid = (b1 & 0xc0) == 0x80
+                && (b2 & 0xc0) == 0x80
+                && !(b0 == 0xe0 && b1 < 0xa0)
+                && !(b0 == 0xed && b1 >= 0xa0)
+            if valid {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                i += 3
+            } else {
+                out.push_bytes([0xef, 0xbf, 0xbd])
+                i += 1
+            }
+        } else if (b0 & 0xf8) == 0xf0 && i + 3 < raw.len() {
+            let b1 = raw[i + 1]
+            let b2 = raw[i + 2]
+            let b3 = raw[i + 3]
+            let valid = (b1 & 0xc0) == 0x80
+                && (b2 & 0xc0) == 0x80
+                && (b3 & 0xc0) == 0x80
+                && !(b0 == 0xf0 && b1 < 0x90)
+                && !(b0 == 0xf4 && b1 >= 0x90)
+                && b0 <= 0xf4
+            if valid {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                out.push_byte(b3)
+                i += 4
+            } else {
+                out.push_bytes([0xef, 0xbf, 0xbd])
+                i += 1
+            }
+        } else {
+            out.push_bytes([0xef, 0xbf, 0xbd])
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => {
+        assert false
+        "?"
+    } }
+}
+
+pub fn format_cmdline_args(service: str, raw_cmdline: [u8]) -> str {
+    let args: Vec<str> = []
+    let seg_start: u64 = 0
+    let seen_argv0 = false
+    let len = raw_cmdline.len()
+
+    for i in 0..=len {
+        let at_end = i == len
+        if !at_end && raw_cmdline[i] != 0 {
+            continue
+        }
+        let seg = raw_cmdline[seg_start..i]
+        seg_start = i + 1
+        if !seen_argv0 {
+            seen_argv0 = true
+            continue
+        }
+        if !seg.is_empty() {
+            args.push(decode_utf8_lossy(seg))
+        }
+    }
+
+    let combined = if args.is_empty() {
+        service.clone()
+    } else {
+        let joined = std.text.join(args, " ")
+        "${service} ${joined}"
+    }
+    sanitize_single_line(combined, 512)
+}

@@ -1,0 +1,679 @@
+namespace pam_rootgate
+
+// Blood implementation of pam_rootgate.so (both mode=conv for polkit-1 and mode=socket for sudo).
+// Actual PAM entrypoints pam_sm_authenticate / pam_sm_setcred live in c/pam_shim.c and map
+// Blood trap unwind (0) -> PAM_IGNORE (25), guaranteeing fail-closed behavior.
+
+priv const PAM_SERVICE: i32 = 1
+priv const PAM_USER: i32 = 2
+priv const PAM_RHOST: i32 = 4
+priv const PAM_RUSER: i32 = 8
+
+priv const PAM_IGNORE: i32 = 25
+
+priv const OUTCOME_ALLOW: i32 = 1
+priv const OUTCOME_DENY: i32 = 2
+priv const OUTCOME_IGNORE: i32 = 3
+
+priv extern service PamSys {
+    fn dispatch_authenticate(
+        pamh: Option<std.ffi.Ptr<u8>>,
+        flags: i32,
+        argc: i32,
+        argv: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "rg_pam_dispatch_authenticate"
+    fn volatile_zero(mut buf: [u8]) = "rg_pam_volatile_zero"
+    fn argv_at(argv: std.ffi.Ptr<u8>, argc: i32, idx: i32, mut out: [u8]) -> i64 = "rg_pam_argv_at"
+    fn get_string_item(pamh: std.ffi.Ptr<u8>, item_type: i32, mut out: [u8]) -> i64 = "rg_pam_get_string_item"
+    fn run_conv_prompt(pamh: std.ffi.Ptr<u8>, prompt: [u8], mut resp: [u8]) -> i64 = "rg_pam_run_conv_prompt"
+    fn peer_creds(fd: i32, mut out_pid: i32, mut out_uid: u32) -> i32 = "rg_pam_peer_creds"
+    fn stdin_fifo_parent(mut out_pid: i32, mut out_uid: u32) -> i32 = "rg_pam_stdin_fifo_parent"
+    fn getuid() -> u32 = "rg_pam_getuid"
+    fn gethostname(mut out: [u8]) -> i64 = "rg_pam_gethostname"
+    fn verify_user_group(caller_uid: u32, group: [u8], mut out_name: [u8]) -> i64 = "rg_pam_verify_user_group"
+    fn lookup_uid(name: [u8], mut out_uid: u32) -> i32 = "rg_pam_lookup_uid"
+    fn getrandom(mut buf: [u8]) -> i32 = "rg_pam_getrandom"
+    fn canonicalize_and_stat(
+        path: [u8],
+        mut out_canon: [u8],
+        mut out_dev: u64,
+        mut out_ino: u64,
+        mut out_uid: u32,
+        mut out_mode: u32,
+        mut out_is_file: i32,
+    ) -> i64 = "rg_pam_canonicalize_and_stat"
+    fn open_proc_dir(pid: i32) -> i32 = "rg_pam_open_proc_dir"
+    fn close_fd(fd: i32) -> i32 = "rg_pam_close_fd"
+    fn readlink_exe(dir_fd: i32, mut out: [u8]) -> i64 = "rg_pam_readlink_exe"
+    fn stat_exe(dir_fd: i32, mut out_dev: u64, mut out_ino: u64) -> i32 = "rg_pam_stat_exe"
+    fn read_proc_at(dir_fd: i32, name: [u8], mut out: [u8]) -> i64 = "rg_pam_read_proc_at"
+    fn read_file_bounded(path: [u8], mut out: [u8]) -> i64 = "rg_pam_read_file_bounded"
+    fn connect_pinned_socket(caller_uid: u32) -> i32 = "rg_pam_connect_pinned_socket"
+    fn write_all(fd: i32, buf: [u8]) -> i32 = "rg_pam_write_all"
+    fn read_line(fd: i32, mut buf: [u8]) -> i64 = "rg_pam_read_line"
+    fn log_stderr(msg: [u8]) = "rg_pam_log_stderr"
+}
+
+priv struct PamErr {
+    reason: str
+}
+
+@derive(Copy)
+priv struct CallerCreds {
+    pid: i32
+    uid: u32
+}
+
+@derive(Copy)
+priv struct PinnedProc {
+    dir_fd: i32
+    expected_dev: u64
+    expected_ino: u64
+    expected_uid: u32
+}
+
+priv fn debug_log(enabled: bool, msg: str) needs { PamSys } {
+    if enabled {
+        let line = "pam_rootgate: ${msg}\n"
+        let bytes = std.bytes.of_str(line)
+        PamSys.log_stderr(bytes.view_of())
+    }
+}
+
+priv fn zero_bytes(mut buf: std.bytes.Bytes) needs { PamSys } {
+    if !buf.is_empty() {
+        let n = buf.len()
+        PamSys.volatile_zero(mut buf.slice_mut(0, n))
+    }
+}
+
+priv fn identify_polkit_caller() -> CallerCreds needs { PamSys } fails { PamErr } {
+    let pid: i32 = 0
+    let uid: u32 = 0
+    if PamSys.peer_creds(0, mut pid, mut uid) == 0 {
+        return CallerCreds { pid: pid, uid: uid }
+    }
+    if PamSys.stdin_fifo_parent(mut pid, mut uid) == 0 {
+        return CallerCreds { pid: pid, uid: uid }
+    }
+    fail PamErr { reason: "unable to identify authenticated peer process" }
+}
+
+priv fn get_pam_string(pamh: std.ffi.Ptr<u8>, item_type: i32) -> str needs { PamSys } fails { PamErr } {
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let n = PamSys.get_string_item(pamh, item_type, mut buf.items.slice_mut(0, 512))
+    if n < 0 {
+        fail PamErr { reason: "pam_get_item failed" }
+    }
+    let slice = buf.view_of()[0..n.to_u64()]
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail PamErr { reason: "pam item is not valid utf-8" }
+    }
+    s
+}
+
+priv fn pam_rhost_is_local(pamh: std.ffi.Ptr<u8>) -> bool needs { PamSys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = PamSys.get_string_item(pamh, PAM_RHOST, mut buf.items.slice_mut(0, 256))
+    if n == -2 {
+        return true
+    }
+    if n < 0 {
+        return false
+    }
+    let slice = buf.view_of()[0..n.to_u64()]
+    let rhost = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => return false
+    }
+    if rhost.is_empty() || rhost == "localhost" {
+        return true
+    }
+    let hbuf: Vec<u8> = Vec.filled(256, 0u8)
+    let hn = PamSys.gethostname(mut hbuf.items.slice_mut(0, 256))
+    if hn < 0 {
+        return false
+    }
+    let hslice = hbuf.view_of()[0..hn.to_u64()]
+    let local = std.text.from_utf8_slice(hslice) catch {
+        std.Malformed { .. } => return false
+    }
+    local == rhost
+}
+
+priv fn verify_user_and_group(
+    caller_uid: u32,
+    pam_user: str,
+    allowed_group: str,
+) -> str needs { PamSys } fails { PamErr } {
+    let grp_bytes = std.bytes.of_str(allowed_group)
+    let name_buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = PamSys.verify_user_group(
+        caller_uid,
+        grp_bytes.view_of(),
+        mut name_buf.items.slice_mut(0, 256),
+    )
+    if n < 0 {
+        fail PamErr { reason: "caller uid/group verification failed" }
+    }
+    let caller_name = std.text.from_utf8_slice(name_buf.view_of()[0..n.to_u64()]) catch {
+        std.Malformed { .. } => fail PamErr { reason: "caller username not utf-8" }
+    }
+    if pam_user != caller_name && pam_user != "root" {
+        fail PamErr { reason: "pam_user does not match caller or root" }
+    }
+    caller_name
+}
+
+priv fn read_file_str(path: str, max_bytes: u64) -> str needs { PamSys } fails { PamErr } {
+    let pbytes = std.bytes.of_str(path)
+    let buf: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let n = PamSys.read_file_bounded(pbytes.view_of(), mut buf.items.slice_mut(0, max_bytes))
+    if n < 0 {
+        fail PamErr { reason: "cannot read ${path}" }
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
+        std.Malformed { .. } => fail PamErr { reason: "non-utf8 content in ${path}" }
+    }
+    s
+}
+
+priv fn read_systemd_session(sid: str) -> str needs { PamSys } fails { PamErr } {
+    if !core.is_valid_session_id(sid) {
+        fail PamErr { reason: "invalid systemd session id" }
+    }
+    read_file_str("/run/systemd/sessions/${sid}", core.MAX_SESSION_BYTES)?
+}
+
+priv fn verify_user_display_is_local_active_graphical(expected_uid: u32) -> () needs { PamSys } fails { PamErr } {
+    let uid_s: str = ""
+    std.text.push_u64(mut uid_s, expected_uid.to_u64())
+    let user_buf = read_file_str("/run/systemd/users/${uid_s}", core.MAX_SESSION_BYTES)?
+    let .Some(display_sid) = core.extract_user_display_session(user_buf) else {
+        fail PamErr { reason: "user has no active display session" }
+    }
+    let display_buf = read_systemd_session(display_sid)?
+    if !core.session_is_local_active_graphical(display_buf, expected_uid) {
+        fail PamErr { reason: "user display session is not a local active graphical session" }
+    }
+}
+
+priv fn verify_local_graphical_session(expected_uid: u32) -> () needs { PamSys } fails { PamErr } {
+    let sid_raw = read_file_str("/proc/self/sessionid", 64)?
+    let sid = sid_raw.trim()
+    if !core.is_valid_audit_sid(sid) {
+        let cgroup_buf = read_file_str("/proc/self/cgroup", core.MAX_CGROUP_BYTES)?
+        if core.cgroup_belongs_to_user_manager(cgroup_buf, expected_uid) {
+            verify_user_display_is_local_active_graphical(expected_uid)?
+            return
+        }
+        fail PamErr { reason: "no active login session id" }
+    }
+
+    let session_buf = read_systemd_session(sid)?
+    if core.session_is_local_active_graphical(session_buf, expected_uid) {
+        return
+    }
+    if core.session_is_local_user_manager(session_buf, expected_uid) {
+        verify_user_display_is_local_active_graphical(expected_uid)?
+        return
+    }
+    fail PamErr { reason: "caller session is not a local active graphical session for this user" }
+}
+
+priv fn read_proc_entry_bytes(dir_fd: i32, name: str, max_bytes: u64) -> Vec<u8> needs { PamSys } fails { PamErr } {
+    let nbytes = std.bytes.of_str(name)
+    let buf: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let n = PamSys.read_proc_at(dir_fd, nbytes.view_of(), mut buf.items.slice_mut(0, max_bytes))
+    if n < 0 {
+        fail PamErr { reason: "failed to read proc entry ${name}" }
+    }
+    buf.truncate(n.to_u64())
+    buf
+}
+
+priv fn verify_agent_process(
+    pid: i32,
+    caller_uid: u32,
+    cfg: core.PamConfig,
+) -> PinnedProc needs { PamSys } fails { PamErr } {
+    if pid <= 1 {
+        fail PamErr { reason: "invalid caller pid" }
+    }
+    let exe_bytes = std.bytes.of_str(cfg.agent_exe)
+    let canon_buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let exp_dev: u64 = 0
+    let exp_ino: u64 = 0
+    let exp_uid: u32 = 0
+    let exp_mode: u32 = 0
+    let exp_is_file: i32 = 0
+
+    let clen = PamSys.canonicalize_and_stat(
+        exe_bytes.view_of(),
+        mut canon_buf.items.slice_mut(0, 4096),
+        mut exp_dev,
+        mut exp_ino,
+        mut exp_uid,
+        mut exp_mode,
+        mut exp_is_file,
+    )
+    if clen < 0 {
+        fail PamErr { reason: "cannot canonicalize or stat agent_exe" }
+    }
+    let meta = core.BinaryStat {
+        is_regular_file: exp_is_file != 0,
+        uid: exp_uid,
+        mode: exp_mode,
+    }
+    core.verify_binary_metadata(meta) catch {
+        core.VerifyError { reason } => fail PamErr { reason: reason }
+    }
+    let canonical_expected = canon_buf.view_of()[0..clen.to_u64()]
+
+    let dir_fd = PamSys.open_proc_dir(pid)
+    if dir_fd < 0 {
+        fail PamErr { reason: "cannot open caller /proc directory" }
+    }
+    errdefer {
+        let _ = PamSys.close_fd(dir_fd)
+    }
+
+    let link_buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let link_len = PamSys.readlink_exe(dir_fd, mut link_buf.items.slice_mut(0, 4096))
+    if link_len < 0 {
+        fail PamErr { reason: "readlinkat exe failed" }
+    }
+    let actual_link = link_buf.view_of()[0..link_len.to_u64()]
+    if !core.constant_time_eq(actual_link, canonical_expected) {
+        fail PamErr { reason: "caller executable path mismatch" }
+    }
+
+    let act_dev: u64 = 0
+    let act_ino: u64 = 0
+    if PamSys.stat_exe(dir_fd, mut act_dev, mut act_ino) != 0 {
+        fail PamErr { reason: "fstatat exe failed" }
+    }
+    if act_dev != exp_dev || act_ino != exp_ino {
+        fail PamErr { reason: "caller executable inode mismatch" }
+    }
+
+    let status_bytes = read_proc_entry_bytes(dir_fd, "status", core.MAX_STATUS_BYTES)?
+    let status_str = std.text.from_utf8_slice(status_bytes.view_of()) catch {
+        std.Malformed { .. } => fail PamErr { reason: "non-utf8 caller proc status" }
+    }
+    if !core.status_matches_uid_and_untraced(status_str, caller_uid) {
+        fail PamErr { reason: "caller process uid mismatch or being traced" }
+    }
+
+    let env_bytes = read_proc_entry_bytes(dir_fd, "environ", core.MAX_ENVIRON_BYTES)?
+    if !core.environ_is_clean(env_bytes.view_of()) {
+        fail PamErr { reason: "caller process has untrusted environment variables" }
+    }
+
+    if cfg.cgroup_suffix is .Some(req_suffix) {
+        let cg_bytes = read_proc_entry_bytes(dir_fd, "cgroup", core.MAX_CGROUP_BYTES)?
+        let cg_str = std.text.from_utf8_slice(cg_bytes.view_of()) catch {
+            std.Malformed { .. } => fail PamErr { reason: "non-utf8 caller cgroup" }
+        }
+        if !core.cgroup_matches_suffix(cg_str, req_suffix) {
+            fail PamErr { reason: "caller process is not in required systemd cgroup" }
+        }
+    }
+
+    PinnedProc {
+        dir_fd: dir_fd,
+        expected_dev: exp_dev,
+        expected_ino: exp_ino,
+        expected_uid: caller_uid,
+    }
+}
+
+priv fn reverify_post_challenge(pinned: PinnedProc) -> () needs { PamSys } fails { PamErr } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    if PamSys.stat_exe(pinned.dir_fd, mut dev, mut ino) != 0 {
+        fail PamErr { reason: "post-challenge fstatat exe failed" }
+    }
+    if dev != pinned.expected_dev || ino != pinned.expected_ino {
+        fail PamErr { reason: "caller executable changed during challenge" }
+    }
+    let status_bytes = read_proc_entry_bytes(pinned.dir_fd, "status", core.MAX_STATUS_BYTES)?
+    let status_str = std.text.from_utf8_slice(status_bytes.view_of()) catch {
+        std.Malformed { .. } => fail PamErr { reason: "non-utf8 caller proc status" }
+    }
+    if !core.status_matches_uid_and_untraced(status_str, pinned.expected_uid) {
+        fail PamErr { reason: "caller process integrity failed post-challenge" }
+    }
+}
+
+priv fn hex_nibble_byte(n: u8) -> u8 {
+    if n < 10 { 0x30 + n } else { 0x61 + (n - 10) }
+}
+
+priv fn generate_nonce_hex() -> std.bytes.Bytes needs { PamSys } fails { PamErr } {
+    let raw: Vec<u8> = Vec.filled(24, 0u8)
+    let rc = PamSys.getrandom(mut raw.items.slice_mut(0, 24))
+    if rc != 0 {
+        PamSys.volatile_zero(mut raw.items.slice_mut(0, 24))
+        fail PamErr { reason: "getrandom failed" }
+    }
+    let out = std.bytes.Bytes.with_capacity(48)
+    for i in 0..24 {
+        let b = raw[i]
+        out.push_byte(hex_nibble_byte(b >> 4))
+        out.push_byte(hex_nibble_byte(b & 0x0f))
+    }
+    PamSys.volatile_zero(mut raw.items.slice_mut(0, 24))
+    out
+}
+
+priv fn run_conv_consent_challenge(pamh: std.ffi.Ptr<u8>) -> () needs { PamSys } fails { PamErr } {
+    let nonce_hex = generate_nonce_hex()?
+    defer {
+        zero_bytes(mut nonce_hex)
+    }
+
+    let prompt = std.bytes.Bytes.with_capacity(core.CONSENT_CHALLENGE_PREFIX.len() + nonce_hex.len())
+    prompt.push_str(core.CONSENT_CHALLENGE_PREFIX)
+    prompt.push_bytes(nonce_hex.view_of())
+    defer {
+        zero_bytes(mut prompt)
+    }
+
+    let expected = std.bytes.Bytes.with_capacity(core.CONSENT_RESPONSE_PREFIX.len() + nonce_hex.len())
+    expected.push_str(core.CONSENT_RESPONSE_PREFIX)
+    expected.push_bytes(nonce_hex.view_of())
+    defer {
+        zero_bytes(mut expected)
+    }
+
+    let resp_buf: Vec<u8> = Vec.filled(256, 0u8)
+    defer {
+        PamSys.volatile_zero(mut resp_buf.items.slice_mut(0, 256))
+    }
+
+    let rlen = PamSys.run_conv_prompt(
+        pamh,
+        prompt.view_of(),
+        mut resp_buf.items.slice_mut(0, 256),
+    )
+    if rlen < 0 {
+        fail PamErr { reason: "PAM conversation failed" }
+    }
+
+    let actual = resp_buf.view_of()[0..rlen.to_u64()]
+    if !core.constant_time_eq(actual, expected.view_of()) {
+        fail PamErr { reason: "consent challenge response mismatch" }
+    }
+}
+
+priv fn resolve_socket_caller_uid(pamh: std.ffi.Ptr<u8>, pam_user: str) -> u32 needs { PamSys } fails { PamErr } {
+    let ruid = PamSys.getuid()
+    if ruid != 0 {
+        return ruid
+    }
+    let candidate = try {
+        let ruser = get_pam_string(pamh, PAM_RUSER)?
+        if ruser.is_empty() { pam_user.clone() } else { ruser }
+    } catch {
+        PamErr { .. } => pam_user.clone()
+    }
+    let cname = std.bytes.of_str(candidate)
+    let uid: u32 = 0
+    if PamSys.lookup_uid(cname.view_of(), mut uid) != 0 {
+        fail PamErr { reason: "failed to resolve username to uid" }
+    }
+    if uid == 0 {
+        fail PamErr { reason: "root caller does not use desktop socket consent" }
+    }
+    uid
+}
+
+priv fn read_self_cmdline(service: str) -> str needs { PamSys } {
+    let pbytes = std.bytes.of_str("/proc/self/cmdline")
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = PamSys.read_file_bounded(pbytes.view_of(), mut buf.items.slice_mut(0, 4096))
+    if n < 0 {
+        return core.sanitize_single_line(service, 64)
+    }
+    core.format_cmdline_args(service, buf.view_of()[0..n.to_u64()])
+}
+
+priv fn run_socket_consent(
+    pamh: std.ffi.Ptr<u8>,
+    service: str,
+    pam_user: str,
+    cfg: core.PamConfig,
+) -> i32 needs { PamSys } fails { PamErr } {
+    if !pam_rhost_is_local(pamh) {
+        fail PamErr { reason: "remote PAM_RHOST session not permitted for local GUI consent" }
+    }
+
+    let caller_uid = resolve_socket_caller_uid(pamh, pam_user)?
+    verify_local_graphical_session(caller_uid)?
+    let caller_name = verify_user_and_group(caller_uid, pam_user, cfg.allowed_group)?
+
+    let sock_fd = PamSys.connect_pinned_socket(caller_uid)
+    if sock_fd < 0 {
+        fail PamErr { reason: "failed to connect to pinned pam.sock" }
+    }
+    defer {
+        let _ = PamSys.close_fd(sock_fd)
+    }
+
+    let peer_pid: i32 = 0
+    let peer_uid: u32 = 0
+    if PamSys.peer_creds(sock_fd, mut peer_pid, mut peer_uid) != 0 {
+        fail PamErr { reason: "missing SO_PEERCRED on pam.sock" }
+    }
+    if peer_uid != caller_uid {
+        fail PamErr { reason: "pam.sock peer uid mismatch" }
+    }
+
+    let pinned = verify_agent_process(peer_pid, caller_uid, cfg)?
+    defer {
+        let _ = PamSys.close_fd(pinned.dir_fd)
+    }
+
+    let nonce_hex = generate_nonce_hex()?
+    defer {
+        zero_bytes(mut nonce_hex)
+    }
+
+    let expected = std.bytes.Bytes.with_capacity(core.CONSENT_RESPONSE_PREFIX.len() + nonce_hex.len())
+    expected.push_str(core.CONSENT_RESPONSE_PREFIX)
+    expected.push_bytes(nonce_hex.view_of())
+    defer {
+        zero_bytes(mut expected)
+    }
+
+    let cmdline = read_self_cmdline(service)
+    let safe_service = core.sanitize_single_line(service, 64)
+    let safe_user = core.sanitize_single_line(caller_name, 64)
+
+    let payload = std.bytes.Bytes.with_capacity(256 + cmdline.len())
+    payload.push_str(core.SOCKET_PROTOCOL_HEADER)
+    payload.push_str("\nservice=")
+    payload.push_str(safe_service)
+    payload.push_str("\nuser=")
+    payload.push_str(safe_user)
+    payload.push_str("\ncommand=")
+    payload.push_str(cmdline)
+    payload.push_str("\nnonce=")
+    payload.push_bytes(nonce_hex.view_of())
+    payload.push_str("\n\n")
+    defer {
+        zero_bytes(mut payload)
+    }
+
+    if PamSys.write_all(sock_fd, payload.view_of()) != 0 {
+        fail PamErr { reason: "failed to write consent request to pam.sock" }
+    }
+
+    let line_buf: Vec<u8> = Vec.filled(256, 0u8)
+    defer {
+        PamSys.volatile_zero(mut line_buf.items.slice_mut(0, 256))
+    }
+
+    let rlen = PamSys.read_line(sock_fd, mut line_buf.items.slice_mut(0, 256))
+    if rlen <= 0 {
+        fail PamErr { reason: "pam.sock closed without response" }
+    }
+
+    let end = rlen.to_u64()
+    while end > 0 && (line_buf[end - 1] == 0x0a || line_buf[end - 1] == 0x0d) {
+        end -= 1
+    }
+    let trimmed = line_buf.view_of()[0..end]
+
+    if core.constant_time_eq(trimmed, expected.view_of()) {
+        reverify_post_challenge(pinned)?
+        return OUTCOME_ALLOW
+    }
+    let denied_bytes = std.bytes.of_str(core.SOCKET_DENIED_RESPONSE)
+    if core.constant_time_eq(trimmed, denied_bytes.view_of()) {
+        return OUTCOME_DENY
+    }
+    fail PamErr { reason: "unexpected consent response from pam.sock" }
+}
+
+priv fn authenticate_impl(
+    pamh: std.ffi.Ptr<u8>,
+    argc: i32,
+    argv: Option<std.ffi.Ptr<u8>>,
+) -> i32 needs { PamSys } {
+    if argc < 0 || argc > 1024 {
+        return OUTCOME_IGNORE
+    }
+    let arg_strings: Vec<str> = []
+    if argc > 0 {
+        let .Some(argv_ptr) = argv else {
+            return OUTCOME_IGNORE
+        }
+        let scratch: Vec<u8> = Vec.filled(4096, 0u8)
+        let i: i32 = 0
+        while i < argc {
+            let n = PamSys.argv_at(argv_ptr, argc, i, mut scratch.items.slice_mut(0, 4096))
+            if n < 0 {
+                return OUTCOME_IGNORE
+            }
+            let arg_str = std.text.from_utf8_slice(scratch.view_of()[0..n.to_u64()]) catch {
+                std.Malformed { .. } => return OUTCOME_IGNORE
+            }
+            arg_strings.push(move arg_str)
+            i += 1
+        }
+    }
+
+    let cfg = core.PamConfig.parse(arg_strings.view_of()) catch {
+        core.VerifyError { .. } => return OUTCOME_IGNORE
+    }
+
+    let service = get_pam_string(pamh, PAM_SERVICE) catch {
+        PamErr { reason } => {
+            debug_log(cfg.debug, "ignored (${reason})")
+            return OUTCOME_IGNORE
+        }
+    }
+    if !cfg.allows_service(service) {
+        debug_log(cfg.debug, "ignored (PAM service not permitted)")
+        return OUTCOME_IGNORE
+    }
+
+    let pam_user = get_pam_string(pamh, PAM_USER) catch {
+        PamErr { reason } => {
+            debug_log(cfg.debug, "ignored (${reason})")
+            return OUTCOME_IGNORE
+        }
+    }
+
+    match cfg.mode {
+        core.AuthMode.Socket => {
+            let res = run_socket_consent(pamh, service, pam_user, cfg) catch {
+                PamErr { reason } => {
+                    debug_log(cfg.debug, "ignored (${reason})")
+                    return OUTCOME_IGNORE
+                }
+            }
+            debug_log(cfg.debug, "socket consent completed for service '${service}'")
+            res
+        }
+        core.AuthMode.Conv => {
+            let caller = identify_polkit_caller() catch {
+                PamErr { reason } => {
+                    debug_log(cfg.debug, "ignored (${reason})")
+                    return OUTCOME_IGNORE
+                }
+            }
+            let pinned = verify_agent_process(caller.pid, caller.uid, cfg) catch {
+                PamErr { reason } => {
+                    debug_log(cfg.debug, "ignored (${reason})")
+                    return OUTCOME_IGNORE
+                }
+            }
+            defer {
+                let _ = PamSys.close_fd(pinned.dir_fd)
+            }
+            let _ = verify_user_and_group(caller.uid, pam_user, cfg.allowed_group) catch {
+                PamErr { reason } => {
+                    debug_log(cfg.debug, "ignored (${reason})")
+                    return OUTCOME_IGNORE
+                }
+            }
+            run_conv_consent_challenge(pamh) catch {
+                PamErr { reason } => {
+                    debug_log(cfg.debug, "ignored (${reason})")
+                    return OUTCOME_IGNORE
+                }
+            }
+            reverify_post_challenge(pinned) catch {
+                PamErr { reason } => {
+                    debug_log(cfg.debug, "ignored (${reason})")
+                    return OUTCOME_IGNORE
+                }
+            }
+            debug_log(cfg.debug, "consent verified for service '${service}'")
+            OUTCOME_ALLOW
+        }
+    }
+}
+
+/// Exported Blood implementation invoked by C fail-closed trampoline `rg_pam_dispatch_authenticate`.
+@export("rg_pam_authenticate_blood")
+pub fn rg_pam_authenticate_blood(
+    pamh: Option<std.ffi.Ptr<u8>>,
+    argc: i32,
+    argv: Option<std.ffi.Ptr<u8>>,
+) -> i32 {
+    let .Some(handle) = pamh else {
+        return OUTCOME_IGNORE
+    }
+    provide { PamSys } {
+        authenticate_impl(handle, argc, argv)
+    }
+}
+
+/// Linux-PAM `auth` module entrypoint (`pam_sm_authenticate`).
+/// All parameters are nullable/scalar so entry cannot trap; dispatches through C
+/// trampoline so any trap in `rg_pam_authenticate_blood` fails closed to `PAM_IGNORE` (25).
+@export("pam_sm_authenticate")
+pub fn pam_sm_authenticate(
+    pamh: Option<std.ffi.Ptr<u8>>,
+    flags: i32,
+    argc: i32,
+    argv: Option<std.ffi.Ptr<u8>>,
+) -> i32 {
+    provide { PamSys } {
+        PamSys.dispatch_authenticate(pamh, flags, argc, argv)
+    }
+}
+
+/// Linux-PAM `auth` credential entrypoint (`pam_sm_setcred`).
+@export("pam_sm_setcred")
+pub fn pam_sm_setcred(
+    _pamh: Option<std.ffi.Ptr<u8>>,
+    _flags: i32,
+    _argc: i32,
+    _argv: Option<std.ffi.Ptr<u8>>,
+) -> i32 {
+    PAM_IGNORE
+}

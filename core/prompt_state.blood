@@ -1,0 +1,398 @@
+namespace core
+
+// Pure Blood state machine for elevation prompts, DirectPam live stacking,
+// burst grace absorption, and FIFO queueing.
+
+pub const MAX_QUEUED_REQUESTS: u64 = 16
+pub const DIRECT_PAM_BURST_GRACE_MS: u64 = 1500
+
+@derive(Eq)
+pub enum AuthKind {
+    Polkit
+    DirectPam { service: str }
+}
+
+@derive(Eq)
+pub struct AuthRequest {
+    pub kind: AuthKind
+    pub action_id: str
+    pub message: str
+    pub command: Option<str>
+    pub cookie: str
+    pub target_user: str
+}
+
+@derive(Eq)
+pub enum AuthDecision {
+    Approved
+    UserDenied(str)
+    Aborted(str)
+}
+
+@derive(Eq)
+pub struct StackedPrompt {
+    pub cookie: str
+    pub command: Option<str>
+}
+
+@derive(Eq)
+pub struct ActiveOverlayState {
+    pub prompt_id: u64
+    pub stack_key: Option<str>
+    pub primary_request: AuthRequest
+    pub stacked: Vec<StackedPrompt>
+}
+
+@derive(Eq)
+pub enum SubmitEffect {
+    PresentNew { prompt_id: u64, request: AuthRequest }
+    StackOntoActive { prompt_id: u64, index: u64, command_text: str, total_count: u64 }
+    AutoApprovedGrace { cookie: str }
+    Queued { cookie: str }
+    RejectedOverflow { cookie: str, reason: str }
+}
+
+@derive(Eq)
+pub struct FinishResult {
+    pub settled_cookies: Vec<str>
+    pub next_present: Option<ActiveOverlayState>
+}
+
+@derive(Eq)
+pub enum CancelEffect {
+    NotFound
+    RemovedFromQueue { cookie: str }
+    RemovedStackedItem { prompt_id: u64, cookie: str, remaining_count: u64 }
+    ClosedActive { prompt_id: u64, settled_cookies: Vec<str>, next_present: Option<ActiveOverlayState> }
+}
+
+pub struct PromptScheduler {
+    pub next_prompt_id: u64
+    pub active: Option<ActiveOverlayState>
+    pub queue: Vec<AuthRequest>
+    pub recent_approvals: Map<str, u64>
+}
+
+pub fn PromptScheduler.new() -> PromptScheduler {
+    PromptScheduler {
+        next_prompt_id: 1,
+        active: .None,
+        queue: [],
+        recent_approvals: Map.new(),
+    }
+}
+
+pub fn make_stack_key(kind: AuthKind, target_user: str) -> Option<str> {
+    match kind {
+        AuthKind.DirectPam { service } => .Some("${service}\u{001f}${target_user}")
+        AuthKind.Polkit => .None
+    }
+}
+
+pub fn badge_text_for(kind: AuthKind, count: u64) -> str {
+    match kind {
+        AuthKind.DirectPam { service } => {
+            let base = if service == "sudo" {
+                "SUDO ELEVATION"
+            } else {
+                let upper = ascii_to_upper(service)
+                "${upper} ELEVATION"
+            }
+            if count > 1 {
+                let cnt: str = ""
+                std.text.push_u64(mut cnt, count)
+                "${base} · ${cnt} REQUESTS"
+            } else {
+                base
+            }
+        }
+        AuthKind.Polkit => "ROOT ELEVATION"
+    }
+}
+
+pub fn headline_text_for(kind: AuthKind) -> str {
+    match kind {
+        AuthKind.DirectPam { service } => {
+            if service == "sudo" {
+                "Allow this command to run as root?"
+            } else {
+                "Allow this action with administrator rights?"
+            }
+        }
+        AuthKind.Polkit => "Allow this app to run with root rights?"
+    }
+}
+
+pub fn allow_label_for(kind: AuthKind, count: u64) -> str {
+    match kind {
+        AuthKind.DirectPam { .. } => {
+            if count > 1 {
+                let cnt: str = ""
+                std.text.push_u64(mut cnt, count)
+                "Allow All (${cnt})"
+            } else {
+                "Allow"
+            }
+        }
+        AuthKind.Polkit => "Allow"
+    }
+}
+
+pub fn deny_label_for(kind: AuthKind, count: u64) -> str {
+    match kind {
+        AuthKind.DirectPam { .. } => {
+            if count > 1 { "Deny All" } else { "Deny" }
+        }
+        AuthKind.Polkit => "Deny"
+    }
+}
+
+priv fn ascii_to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x61 && b <= 0x7a {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn activate_request(mut sched: PromptScheduler, move req: AuthRequest) -> ActiveOverlayState {
+    let id = sched.next_prompt_id
+    sched.next_prompt_id += 1
+    let sk = make_stack_key(req.kind, req.target_user)
+    let first_cookie = req.cookie.clone()
+    let first_cmd: Option<str> = if req.command is .Some(c) { .Some(c.clone()) } else { .None }
+    let state = ActiveOverlayState {
+        prompt_id: id,
+        stack_key: sk,
+        primary_request: req,
+        stacked: [StackedPrompt { cookie: first_cookie, command: first_cmd }],
+    }
+    let snapshot = clone_active_state(state)
+    sched.active = .Some(state)
+    snapshot
+}
+
+priv fn clone_auth_kind(k: AuthKind) -> AuthKind {
+    match k {
+        AuthKind.Polkit => AuthKind.Polkit
+        AuthKind.DirectPam { service } => AuthKind.DirectPam { service: service.clone() }
+    }
+}
+
+pub fn clone_auth_request(r: AuthRequest) -> AuthRequest {
+    AuthRequest {
+        kind: clone_auth_kind(r.kind),
+        action_id: r.action_id.clone(),
+        message: r.message.clone(),
+        command: if r.command is .Some(c) { .Some(c.clone()) } else { .None },
+        cookie: r.cookie.clone(),
+        target_user: r.target_user.clone(),
+    }
+}
+
+priv fn clone_active_state(s: ActiveOverlayState) -> ActiveOverlayState {
+    let stacked: Vec<StackedPrompt> = []
+    for i in 0..s.stacked.len() {
+        let item = s.stacked[i]
+        let cmd: Option<str> = if item.command is .Some(c) { .Some(c.clone()) } else { .None }
+        stacked.push(StackedPrompt { cookie: item.cookie.clone(), command: cmd })
+    }
+    ActiveOverlayState {
+        prompt_id: s.prompt_id,
+        stack_key: if s.stack_key is .Some(k) { .Some(k.clone()) } else { .None },
+        primary_request: clone_auth_request(s.primary_request),
+        stacked: stacked,
+    }
+}
+
+pub fn PromptScheduler.submit(
+    mut sched: PromptScheduler,
+    move request: AuthRequest,
+    now_ms: u64,
+) -> SubmitEffect {
+    let incoming_key = make_stack_key(request.kind, request.target_user)
+
+    if incoming_key is .Some(key) {
+        if sched.active is .Some(active) {
+            let matches_stack = if active.stack_key is .Some(ak) { ak == key } else { false }
+            if matches_stack {
+                if active.stacked.len() >= MAX_QUEUED_REQUESTS {
+                    return SubmitEffect.RejectedOverflow {
+                        cookie: request.cookie,
+                        reason: "Too many stacked elevation requests",
+                    }
+                }
+                let cmd_text = if request.command is .Some(c) {
+                    c.clone()
+                } else {
+                    match request.kind {
+                        AuthKind.DirectPam { service } => service.clone()
+                        AuthKind.Polkit => request.action_id.clone()
+                    }
+                }
+                let updated = clone_active_state(active)
+                let new_idx = updated.stacked.len() + 1
+                updated.stacked.push(StackedPrompt {
+                    cookie: request.cookie,
+                    command: .Some(cmd_text.clone()),
+                })
+                let pid = updated.prompt_id
+                let total = updated.stacked.len()
+                sched.active = .Some(updated)
+                return SubmitEffect.StackOntoActive {
+                    prompt_id: pid,
+                    index: new_idx,
+                    command_text: cmd_text,
+                    total_count: total,
+                }
+            }
+        } else {
+            // Check 1500ms post-Allow burst grace window.
+            if sched.recent_approvals.get_view(key) is .Some(last_ms) {
+                if now_ms >= last_ms && (now_ms - last_ms) <= DIRECT_PAM_BURST_GRACE_MS {
+                    return SubmitEffect.AutoApprovedGrace { cookie: request.cookie }
+                }
+            }
+        }
+    }
+
+    if sched.active.is_some() {
+        if sched.queue.len() >= MAX_QUEUED_REQUESTS {
+            return SubmitEffect.RejectedOverflow {
+                cookie: request.cookie,
+                reason: "Too many pending elevation requests",
+            }
+        }
+        let c = request.cookie.clone()
+        sched.queue.push(move request)
+        return SubmitEffect.Queued { cookie: c }
+    }
+
+    let presented = activate_request(mut sched, move request)
+    SubmitEffect.PresentNew {
+        prompt_id: presented.prompt_id,
+        request: presented.primary_request,
+    }
+}
+
+priv fn pop_next_queued(mut sched: PromptScheduler) -> Option<ActiveOverlayState> {
+    if sched.queue.is_empty() {
+        return .None
+    }
+    let next = clone_auth_request(sched.queue[0])
+    let rest: Vec<AuthRequest> = []
+    for i in 1..sched.queue.len() {
+        rest.push(clone_auth_request(sched.queue[i]))
+    }
+    sched.queue = rest
+    .Some(activate_request(mut sched, move next))
+}
+
+pub fn PromptScheduler.finish_active(
+    mut sched: PromptScheduler,
+    prompt_id: u64,
+    approved: bool,
+    now_ms: u64,
+) -> FinishResult {
+    let .Some(active) = sched.active else {
+        return FinishResult { settled_cookies: [], next_present: .None }
+    }
+    if active.prompt_id != prompt_id {
+        return FinishResult { settled_cookies: [], next_present: .None }
+    }
+
+    let cookies: Vec<str> = []
+    for i in 0..active.stacked.len() {
+        cookies.push(active.stacked[i].cookie.clone())
+    }
+    if active.stack_key is .Some(key) {
+        if approved {
+            sched.recent_approvals.insert(key.clone(), now_ms)
+        } else {
+            let _ = sched.recent_approvals.remove(key)
+        }
+    }
+
+    sched.active = .None
+    let next = pop_next_queued(mut sched)
+    FinishResult {
+        settled_cookies: cookies,
+        next_present: next,
+    }
+}
+
+pub fn PromptScheduler.cancel_cookie(mut sched: PromptScheduler, cookie: str) -> CancelEffect {
+    if sched.active is .Some(active) {
+        let found_idx: Option<u64> = .None
+        for i in 0..active.stacked.len() {
+            if active.stacked[i].cookie == cookie {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        if found_idx is .Some(pos) {
+            let pid = active.prompt_id
+            if active.stacked.len() <= 1 {
+                sched.active = .None
+                let next = pop_next_queued(mut sched)
+                return CancelEffect.ClosedActive {
+                    prompt_id: pid,
+                    settled_cookies: [cookie.clone()],
+                    next_present: next,
+                }
+            }
+            let updated = clone_active_state(active)
+            let kept: Vec<StackedPrompt> = []
+            for i in 0..updated.stacked.len() {
+                if i != pos {
+                    let it = updated.stacked[i]
+                    let cmd: Option<str> = if it.command is .Some(c) { .Some(c.clone()) } else { .None }
+                    kept.push(StackedPrompt { cookie: it.cookie.clone(), command: cmd })
+                }
+            }
+            let remaining = kept.len()
+            updated.stacked = kept
+            sched.active = .Some(updated)
+            return CancelEffect.RemovedStackedItem {
+                prompt_id: pid,
+                cookie: cookie.clone(),
+                remaining_count: remaining,
+            }
+        }
+    }
+
+    let found_q = false
+    let remaining_q: Vec<AuthRequest> = []
+    for i in 0..sched.queue.len() {
+        if sched.queue[i].cookie == cookie {
+            found_q = true
+        } else {
+            remaining_q.push(clone_auth_request(sched.queue[i]))
+        }
+    }
+    if found_q {
+        sched.queue = remaining_q
+        return CancelEffect.RemovedFromQueue { cookie: cookie.clone() }
+    }
+    CancelEffect.NotFound
+}
+
+pub fn PromptScheduler.drain_all_cookies(mut sched: PromptScheduler) -> Vec<str> {
+    let cookies: Vec<str> = []
+    if sched.active is .Some(active) {
+        for i in 0..active.stacked.len() {
+            cookies.push(active.stacked[i].cookie.clone())
+        }
+    }
+    sched.active = .None
+    for i in 0..sched.queue.len() {
+        cookies.push(sched.queue[i].cookie.clone())
+    }
+    sched.queue = []
+    cookies
+}

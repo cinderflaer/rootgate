@@ -1,0 +1,162 @@
+namespace core
+
+// Pure Blood Polkit agent-helper protocol parser and utilities.
+
+@derive(Eq)
+pub enum HelperEvent {
+    ConsentChallenge(str)
+    Prompt { message: str, echo: bool }
+    Error(str)
+    Info(str)
+    Success
+    Failure
+}
+
+@derive(Eq)
+pub enum HelperOutcome {
+    Success
+    Cancelled
+    Failure(Option<str>)
+}
+
+pub fn is_valid_nonce(nonce: str) -> bool {
+    let n = nonce.len()
+    if n < 16 || n > 128 {
+        return false
+    }
+    for i in 0..n {
+        let b = nonce.byte(i)
+        let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30 && b <= 0x39 {
+        .Some(b - 0x30)
+    } else if b >= 0x61 && b <= 0x66 {
+        .Some(b - 0x61 + 10)
+    } else if b >= 0x41 && b <= 0x46 {
+        .Some(b - 0x41 + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn unescape_polkit_line(input: str) -> str {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == 0x5c && i + 1 < n {
+            let next = input.byte(i + 1)
+            if next == 0x5c {
+                out.push_byte(0x5c)
+                i += 2
+                continue
+            } else if next == 0x6e {
+                out.push_byte(0x0a)
+                i += 2
+                continue
+            } else if next == 0x74 {
+                out.push_byte(0x09)
+                i += 2
+                continue
+            } else if next == 0x78 && i + 3 < n {
+                if parse_hex_nibble(input.byte(i + 2)) is .Some(hi) {
+                    if parse_hex_nibble(input.byte(i + 3)) is .Some(lo) {
+                        out.push_byte((hi << 4) | lo)
+                        i += 4
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    decode_utf8_lossy(out.view_of())
+}
+
+pub fn trim_line_endings(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == 0x0a || b == 0x0d {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let slice: view str = raw[0..end]
+    slice.to_owned()
+}
+
+pub fn parse_helper_line(raw: str) -> Option<HelperEvent> {
+    let line = trim_line_endings(raw)
+    if line == "SUCCESS" {
+        return .Some(HelperEvent.Success)
+    }
+    if line == "FAILURE" {
+        return .Some(HelperEvent.Failure)
+    }
+    if line.starts_with("PAM_PROMPT_ECHO_OFF") {
+        let tail: view str = line[19..]
+        let msg = unescape_polkit_line(tail.trim())
+        if msg.starts_with(CONSENT_CHALLENGE_PREFIX) {
+            let nonce_v: view str = msg[CONSENT_CHALLENGE_PREFIX.len()..]
+            let nonce = nonce_v.to_owned()
+            if is_valid_nonce(nonce) {
+                return .Some(HelperEvent.ConsentChallenge(nonce))
+            }
+        }
+        let prompt_msg = if msg.is_empty() { "Password:" } else { msg }
+        return .Some(HelperEvent.Prompt { message: prompt_msg, echo: false })
+    }
+    if line.starts_with("PAM_PROMPT_ECHO_ON") {
+        let tail: view str = line[18..]
+        let msg = unescape_polkit_line(tail.trim())
+        let prompt_msg = if msg.is_empty() { "Input:" } else { msg }
+        return .Some(HelperEvent.Prompt { message: prompt_msg, echo: true })
+    }
+    if line.starts_with("PAM_ERROR_MSG") {
+        let tail: view str = line[13..]
+        return .Some(HelperEvent.Error(unescape_polkit_line(tail.trim())))
+    }
+    if line.starts_with("PAM_TEXT_INFO") {
+        let tail: view str = line[13..]
+        return .Some(HelperEvent.Info(unescape_polkit_line(tail.trim())))
+    }
+    .None
+}
+
+pub fn extract_command_summary(details: Map<str, str>) -> Option<str> {
+    let keys: Vec<str> = ["command_line", "program", "polkit.program", "unit"]
+    for i in 0..keys.len() {
+        if details.get_view(keys[i]) is .Some(val) {
+            let trimmed = val.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
+pub fn strip_newlines(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b != 0x0a && b != 0x0d {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => {
+        assert false
+        "?"
+    } }
+}

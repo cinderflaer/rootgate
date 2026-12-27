@@ -1,0 +1,16 @@
+Package {
+    name: "agent"
+    version: "0.1.0"
+    entry: "agent.main"
+    deps: [
+        Dep { name: "core" }
+    ]
+    ffi: Ffi {
+        symbols: ["rg_sys_*", "rg_ui_*", "rg_blood_thread_main"]
+        common: Link {
+            c_sources: ["c/sys_shim.c", "c/gtk_ui_shim.c"]
+            libs: ["gtk-4", "gtk4-layer-shell", "gio-2.0", "gobject-2.0", "glib-2.0"]
+            ld_flags: ["-Wl,-rpath,/usr/lib"]
+        }
+    }
+}

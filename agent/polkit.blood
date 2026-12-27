@@ -1,0 +1,493 @@
+namespace agent
+
+// Blood System D-Bus Polkit authentication agent using Pure Blood core.dbus_wire.
+
+priv const SYSTEM_DBUS_PATH: str = "/run/dbus/system_bus_socket"
+
+priv struct PolkitErr {
+    reason: str
+}
+
+priv struct PendingAuth {
+    cookie: str
+    reply_serial: u32
+    sender: Option<str>
+    ticket_id: u64
+    cancel_w: i32
+}
+
+priv struct WaiterRecord {
+    handle: u64
+    reply_serial: u32
+    sender: Option<str>
+}
+
+priv fn dbus_sasl_auth(fd: i32, uid: u32) -> () needs { AgentSys } fails { PolkitErr } {
+    let nul: Vec<u8> = [0u8]
+    if AgentSys.write_all(fd, nul.view_of()) != 0 {
+        fail PolkitErr { reason: "failed to send D-Bus NUL byte" }
+    }
+    let auth_cmd = core.format_sasl_external(uid)
+    let ab = std.bytes.of_str(auth_cmd)
+    if AgentSys.write_all(fd, ab.view_of()) != 0 {
+        fail PolkitErr { reason: "failed to send D-Bus AUTH EXTERNAL" }
+    }
+    let line_buf: Vec<u8> = Vec.filled(512, 0u8)
+    let n = AgentSys.read_line(fd, mut line_buf.items.slice_mut(0, 512), 5000)
+    if n <= 0 {
+        fail PolkitErr { reason: "D-Bus SASL handshake failed (EOF)" }
+    }
+    let line = core.decode_utf8_lossy(line_buf.view_of()[0..n.to_u64()])
+    if !line.starts_with("OK ") {
+        fail PolkitErr { reason: "D-Bus SASL AUTH EXTERNAL rejected: ${line.trim()}" }
+    }
+    let begin = std.bytes.of_str("BEGIN\r\n")
+    if AgentSys.write_all(fd, begin.view_of()) != 0 {
+        fail PolkitErr { reason: "failed to send D-Bus BEGIN" }
+    }
+}
+
+priv fn dbus_read_message(fd: i32) -> core.DbusMessage needs { AgentSys } fails { PolkitErr } {
+    let prefix: Vec<u8> = Vec.filled(16, 0u8)
+    let rc = AgentSys.read_exact(fd, mut prefix.items.slice_mut(0, 16))
+    if rc <= 0 {
+        fail PolkitErr { reason: "system D-Bus connection closed" }
+    }
+    let total = core.dbus_frame_total_len(prefix.view_of()) catch {
+        core.DbusError { reason } => fail PolkitErr { reason: reason }
+    }
+    let full: Vec<u8> = Vec.filled(total, 0u8)
+    for i in 0..16 {
+        full[i] = prefix[i]
+    }
+    if total > 16 {
+        let rest_rc = AgentSys.read_exact(fd, mut full.items.slice_mut(16, total))
+        if rest_rc <= 0 {
+            fail PolkitErr { reason: "truncated D-Bus frame on system bus" }
+        }
+    }
+    let msg = core.decode_message(full.view_of()) catch {
+        core.DbusError { reason } => fail PolkitErr { reason: reason }
+    }
+    msg
+}
+
+priv fn dbus_call_sync(fd: i32, frame: [u8], expect_serial: u32) -> core.DbusMessage needs { AgentSys } fails { PolkitErr } {
+    if AgentSys.write_all(fd, frame) != 0 {
+        fail PolkitErr { reason: "failed to write D-Bus method call" }
+    }
+    loop {
+        let msg = dbus_read_message(fd)?
+        if msg.reply_serial == .Some(expect_serial) {
+            if msg.msg_type == core.DBUS_MSG_ERROR {
+                let err_name = if msg.error_name is .Some(n) { n.clone() } else { "D-Bus error" }
+                let detail = core.decode_single_string_body(msg) catch {
+                    core.DbusError { .. } => err_name.clone()
+                }
+                fail PolkitErr { reason: "${err_name}: ${detail}" }
+            }
+            if msg.msg_type == core.DBUS_MSG_METHOD_RETURN {
+                return msg
+            }
+        }
+    }
+}
+
+priv fn resolve_preferred_identity(uids: [u32], current_uid: u32) -> Option<str> needs { AgentSys } {
+    let first: Option<str> = .None
+    for i in 0..uids.len() {
+        let u = uids[i]
+        if lookup_username(u) is .Some(name) {
+            if u == current_uid {
+                return .Some(name)
+            }
+            if first.is_none() {
+                first = .Some(name)
+            }
+        }
+    }
+    first
+}
+
+priv fn resolve_session_id_dbus(
+    fd: i32,
+    uid: u32,
+    mut next_serial: u32,
+    override_opt: Option<str>,
+) -> str needs { AgentSys } fails { PolkitErr } {
+    if override_opt is .Some(sid) {
+        let t = sid.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let s1 = next_serial
+    next_serial += 1
+    let get_user = core.encode_login1_get_user(s1, uid)
+    let user_reply = dbus_call_sync(fd, get_user.view_of(), s1)?
+    let user_path = core.decode_single_string_body(user_reply) catch {
+        core.DbusError { reason } => fail PolkitErr { reason: "login1 GetUser decode failed: ${reason}" }
+    }
+
+    let s2 = next_serial
+    next_serial += 1
+    let get_disp = core.encode_login1_get_display(s2, user_path)
+    let disp_reply = dbus_call_sync(fd, get_disp.view_of(), s2)?
+    let sid = core.decode_login1_display_body(disp_reply) catch {
+        core.DbusError { reason } => fail PolkitErr { reason: "login1 User.Display decode failed: ${reason}" }
+    }
+    if sid.is_empty() {
+        fail PolkitErr { reason: "no active login1 Display session found" }
+    }
+    sid
+}
+
+priv fn send_dbus_frame(fd: i32, frame: [u8]) needs { AgentSys } {
+    let _ = AgentSys.write_all(fd, frame)
+}
+
+priv fn polkit_waiter_run(ticket_id: u64, notify_w: u64, cancel_r: i32, _unused: i32) -> i32 needs { AgentSys } {
+    defer {
+        AgentSys.close_fd(cancel_r)
+        AgentSys.ticket_free(ticket_id)
+    }
+    let reason_buf: Vec<u8> = Vec.filled(256, 0u8)
+    let rlen: i64 = 0
+    let outcome = AgentSys.ticket_wait(
+        ticket_id,
+        -1,
+        cancel_r,
+        mut reason_buf.items.slice_mut(0, 256),
+        mut rlen,
+    )
+    if rlen > 0 {
+        AgentSys.thread_set_result_str(reason_buf.view_of()[0..rlen.to_u64()])
+    } else {
+        let def_b = std.bytes.of_str("Authentication cancelled")
+        AgentSys.thread_set_result_str(def_b.view_of())
+    }
+    AgentSys.pipe_wake(notify_w.to_i32())
+    outcome
+}
+
+priv fn remove_pending_by_serial(pending: Vec<PendingAuth>, reply_serial: u32) -> Vec<PendingAuth> needs { AgentSys } {
+    let kept: Vec<PendingAuth> = []
+    for i in 0..pending.len() {
+        let p = pending[i]
+        if p.reply_serial == reply_serial {
+            AgentSys.close_fd(p.cancel_w)
+        } else {
+            let s_cp: Option<str> = if p.sender is .Some(s) { .Some(s.clone()) } else { .None }
+            kept.push(PendingAuth {
+                cookie: p.cookie.clone(),
+                reply_serial: p.reply_serial,
+                sender: s_cp,
+                ticket_id: p.ticket_id,
+                cancel_w: p.cancel_w,
+            })
+        }
+    }
+    kept
+}
+
+priv fn drain_finished_waiters(
+    fd: i32,
+    mut next_serial: u32,
+    mut pending: Vec<PendingAuth>,
+    waiters: Vec<WaiterRecord>,
+) -> Vec<WaiterRecord> needs { AgentSys } {
+    let remaining: Vec<WaiterRecord> = []
+    let rbuf: Vec<u8> = Vec.filled(256, 0u8)
+    let rlen: i64 = 0
+    for i in 0..waiters.len() {
+        let w = waiters[i]
+        let sender_cp: Option<str> = if w.sender is .Some(s) { .Some(s.clone()) } else { .None }
+        if AgentSys.thread_is_done(w.handle) != 0 {
+            let dec = AgentSys.thread_join(w.handle, mut rbuf.items.slice_mut(0, 256), mut rlen)
+            pending = remove_pending_by_serial(pending, w.reply_serial)
+            let ser = next_serial
+            next_serial += 1
+            if dec == DECISION_APPROVED || dec == WAIT_CANCELLED {
+                let rep = core.encode_method_return_empty(ser, w.reply_serial, sender_cp)
+                send_dbus_frame(fd, rep.view_of())
+            } else {
+                let reason = if rlen > 0 {
+                    core.decode_utf8_lossy(rbuf.view_of()[0..rlen.to_u64()])
+                } else {
+                    "Authentication cancelled"
+                }
+                let rep = core.encode_error_reply(
+                    ser,
+                    w.reply_serial,
+                    sender_cp,
+                    core.POLKIT_ERROR_CANCELLED,
+                    reason,
+                )
+                send_dbus_frame(fd, rep.view_of())
+            }
+        } else {
+            remaining.push(WaiterRecord {
+                handle: w.handle,
+                reply_serial: w.reply_serial,
+                sender: sender_cp,
+            })
+        }
+    }
+    remaining
+}
+
+priv fn run_polkit_service_impl(
+    bus_path: str,
+    session_override: Option<str>,
+    locale: str,
+    shutdown_fd: i32,
+) -> () needs { AgentSys } fails { PolkitErr } {
+    let bus_b = std.bytes.of_str(bus_path)
+    let fd = AgentSys.unix_connect(bus_b.view_of(), 0, 10000)
+    if fd < 0 {
+        fail PolkitErr { reason: "failed to connect to system D-Bus at ${bus_path}" }
+    }
+    defer {
+        AgentSys.close_fd(fd)
+    }
+
+    let uid = AgentSys.getuid()
+    dbus_sasl_auth(fd, uid)?
+
+    let next_serial: u32 = 1
+    let hello_ser = next_serial
+    next_serial += 1
+    let hello = core.encode_hello(hello_ser)
+    let _ = dbus_call_sync(fd, hello.view_of(), hello_ser)?
+
+    let session_id = resolve_session_id_dbus(fd, uid, mut next_serial, session_override)?
+
+    let reg_ser = next_serial
+    next_serial += 1
+    let reg = core.encode_register_agent(reg_ser, session_id, locale, core.POLKIT_AGENT_OBJECT_PATH)
+    let _ = dbus_call_sync(fd, reg.view_of(), reg_ser) catch {
+        PolkitErr { reason } => {
+            fail PolkitErr {
+                reason: "RegisterAuthenticationAgent failed (is another polkit agent running?): ${reason}",
+            }
+        }
+    }
+
+    eprint_line("rootgate-agent: registered Polkit authentication agent for session '${session_id}' at ${core.POLKIT_AGENT_OBJECT_PATH}")
+
+    let notify_r: i32 = -1
+    let notify_w: i32 = -1
+    if AgentSys.pipe_create(mut notify_r, mut notify_w) != 0 {
+        fail PolkitErr { reason: "failed to create polkit notify pipe" }
+    }
+    defer {
+        AgentSys.close_fd(notify_r)
+        AgentSys.close_fd(notify_w)
+    }
+
+    let pending: Vec<PendingAuth> = []
+    let waiters: Vec<WaiterRecord> = []
+    let dummy_buf: Vec<u8> = Vec.filled(8, 0u8)
+    let dummy_len: i64 = 0
+    defer {
+        for i in 0..pending.len() {
+            AgentSys.pipe_wake(pending[i].cancel_w)
+            AgentSys.close_fd(pending[i].cancel_w)
+        }
+        for i in 0..waiters.len() {
+            let _ = AgentSys.thread_join(waiters[i].handle, mut dummy_buf.items.slice_mut(0, 8), mut dummy_len)
+        }
+        let unreg_ser = next_serial
+        let unreg = core.encode_unregister_agent(unreg_ser, session_id, core.POLKIT_AGENT_OBJECT_PATH)
+        send_dbus_frame(fd, unreg.view_of())
+    }
+
+    let drain_buf: Vec<u8> = Vec.filled(64, 0u8)
+    let empty: Vec<u8> = []
+    loop {
+        waiters = drain_finished_waiters(fd, mut next_serial, mut pending, waiters)
+
+        let pmask = AgentSys.poll_two(fd, shutdown_fd, 50)
+        if pmask < 0 {
+            break
+        }
+        if (pmask & 2) != 0 {
+            break
+        }
+        let nmask = AgentSys.poll_two(notify_r, -1, 0)
+        if (nmask & 1) != 0 {
+            let _ = AgentSys.read_line(notify_r, mut drain_buf.items.slice_mut(0, 64), 0)
+            waiters = drain_finished_waiters(fd, mut next_serial, mut pending, waiters)
+        }
+        if (pmask & 1) == 0 {
+            continue
+        }
+
+        let msg = dbus_read_message(fd)?
+        if msg.msg_type != core.DBUS_MSG_METHOD_CALL {
+            continue
+        }
+        if msg.path != .Some(core.POLKIT_AGENT_OBJECT_PATH) {
+            continue
+        }
+        let .Some(member) = msg.member else {
+            continue
+        }
+
+        if member == "Ping" {
+            let ser = next_serial
+            next_serial += 1
+            let rep = core.encode_method_return_empty(ser, msg.serial, msg.sender)
+            send_dbus_frame(fd, rep.view_of())
+        } else if member == "Introspect" {
+            let ser = next_serial
+            next_serial += 1
+            let rep = core.encode_method_return_string(ser, msg.serial, msg.sender, core.POLKIT_AGENT_INTROSPECT_XML)
+            send_dbus_frame(fd, rep.view_of())
+        } else if member == "BeginAuthentication" {
+            let call = core.decode_begin_authentication(msg) catch {
+                core.DbusError { reason } => {
+                    let ser = next_serial
+                    next_serial += 1
+                    let rep = core.encode_error_reply(ser, msg.serial, msg.sender, core.POLKIT_ERROR_FAILED, reason)
+                    send_dbus_frame(fd, rep.view_of())
+                    continue
+                }
+            }
+            let .Some(target_user) = resolve_preferred_identity(call.unix_user_uids.view_of(), uid) else {
+                let ser = next_serial
+                next_serial += 1
+                let rep = core.encode_error_reply(
+                    ser,
+                    msg.serial,
+                    msg.sender,
+                    core.POLKIT_ERROR_FAILED,
+                    "no valid unix-user identity provided",
+                )
+                send_dbus_frame(fd, rep.view_of())
+                continue
+            }
+
+            let command = core.extract_command_summary(call.details)
+            let req = core.AuthRequest {
+                kind: core.AuthKind.Polkit,
+                action_id: call.action_id,
+                message: call.message,
+                command: command,
+                cookie: call.cookie.clone(),
+                target_user: target_user,
+            }
+
+            let ticket_id = AgentSys.ticket_create()
+            let cr: i32 = -1
+            let cw: i32 = -1
+            if ticket_id == 0 || AgentSys.pipe_create(mut cr, mut cw) != 0 {
+                if ticket_id != 0 {
+                    AgentSys.ticket_free(ticket_id)
+                }
+                let ser = next_serial
+                next_serial += 1
+                let rep = core.encode_error_reply(
+                    ser,
+                    msg.serial,
+                    msg.sender,
+                    core.POLKIT_ERROR_FAILED,
+                    "UI event loop unavailable",
+                )
+                send_dbus_frame(fd, rep.view_of())
+                continue
+            }
+
+            let sender_cp1: Option<str> = if msg.sender is .Some(s) { .Some(s.clone()) } else { .None }
+            let sender_cp2: Option<str> = if msg.sender is .Some(s) { .Some(s.clone()) } else { .None }
+
+            let wh = AgentSys.thread_spawn(
+                THREAD_POLKIT_WAITER,
+                ticket_id,
+                notify_w.to_u64(),
+                cr,
+                shutdown_fd,
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+            )
+            if wh == 0 {
+                AgentSys.close_fd(cr)
+                AgentSys.close_fd(cw)
+                AgentSys.ticket_free(ticket_id)
+                let ser = next_serial
+                next_serial += 1
+                let rep = core.encode_error_reply(
+                    ser,
+                    msg.serial,
+                    msg.sender,
+                    core.POLKIT_ERROR_FAILED,
+                    "failed to spawn polkit auth waiter",
+                )
+                send_dbus_frame(fd, rep.view_of())
+                continue
+            }
+
+            pending.push(PendingAuth {
+                cookie: call.cookie.clone(),
+                reply_serial: msg.serial,
+                sender: sender_cp1,
+                ticket_id: ticket_id,
+                cancel_w: cw,
+            })
+            waiters.push(WaiterRecord {
+                handle: wh,
+                reply_serial: msg.serial,
+                sender: sender_cp2,
+            })
+            push_begin_auth(ticket_id, req)
+        } else if member == "CancelAuthentication" {
+            let cookie = core.decode_single_string_body(msg) catch {
+                core.DbusError { reason } => {
+                    let ser = next_serial
+                    next_serial += 1
+                    let rep = core.encode_error_reply(ser, msg.serial, msg.sender, core.POLKIT_ERROR_FAILED, reason)
+                    send_dbus_frame(fd, rep.view_of())
+                    continue
+                }
+            }
+            if !cookie.is_empty() {
+                let kept: Vec<PendingAuth> = []
+                for i in 0..pending.len() {
+                    let p = pending[i]
+                    if p.cookie == cookie {
+                        AgentSys.pipe_wake(p.cancel_w)
+                        AgentSys.close_fd(p.cancel_w)
+                    } else {
+                        let s_cp: Option<str> = if p.sender is .Some(s) { .Some(s.clone()) } else { .None }
+                        kept.push(PendingAuth {
+                            cookie: p.cookie.clone(),
+                            reply_serial: p.reply_serial,
+                            sender: s_cp,
+                            ticket_id: p.ticket_id,
+                            cancel_w: p.cancel_w,
+                        })
+                    }
+                }
+                pending = kept
+                push_cancel_auth(cookie)
+            }
+            let ser = next_serial
+            next_serial += 1
+            let rep = core.encode_method_return_empty(ser, msg.serial, msg.sender)
+            send_dbus_frame(fd, rep.view_of())
+        }
+    }
+}
+
+priv fn polkit_service_run(bus_path: str, session_override: Option<str>, locale: str, shutdown_fd: i32) -> i32 needs { AgentSys } {
+    run_polkit_service_impl(bus_path, session_override, locale, shutdown_fd) catch {
+        PolkitErr { reason } => {
+            eprint_line("rootgate-agent: ${reason}")
+            push_quit(1)
+            return 1
+        }
+    }
+    0
+}

@@ -1,0 +1,37 @@
+namespace pam_rootgate
+
+// Integration tests for pam_rootgate C-shim + Blood authentication logic.
+
+test "null pam handle fails closed to ignore" {
+    let rc = rg_pam_authenticate_blood(.None, 0, .None)
+    assert rc == OUTCOME_IGNORE
+}
+
+test "generate_nonce_hex produces 48 lowercase hex chars" {
+    provide { PamSys } {
+        let n1 = generate_nonce_hex() catch { PamErr { .. } => {
+            assert false
+            return
+        } }
+        let n2 = generate_nonce_hex() catch { PamErr { .. } => {
+            assert false
+            return
+        } }
+        let s1 = n1.to_str() catch { std.Malformed { .. } => {
+            assert false
+            return
+        } }
+        let s2 = n2.to_str() catch { std.Malformed { .. } => {
+            assert false
+            return
+        } }
+        assert s1.len() == 48
+        assert s2.len() == 48
+        assert core.is_valid_nonce(s1)
+        assert core.is_valid_nonce(s2)
+        assert s1 != s2
+        zero_bytes(mut n1)
+        zero_bytes(mut n2)
+        assert n1.view_of()[0] == 0
+    }
+}

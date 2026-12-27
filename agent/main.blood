@@ -1,0 +1,249 @@
+namespace agent
+
+// Entry point and OS thread dispatcher for rootgate-agent.
+
+/// Single exported Blood dispatcher invoked by dedicated OS worker threads from c/sys_shim.c.
+@export("rg_blood_thread_main")
+pub fn rg_blood_thread_main(kind: i32, u1: u64, u2: u64, i1: i32, i2: i32) -> i32 {
+    provide { AgentSys, UiBridge } {
+        if kind == THREAD_SIGNAL {
+            let mask = AgentSys.poll_two(i1, i2, -1)
+            if (mask & 1) != 0 {
+                push_quit(0)
+            }
+            return 0
+        }
+        if kind == THREAD_COORDINATOR {
+            let ov_s = read_thread_arg_str(1)
+            let def_s = read_thread_arg_str(2)
+            let demo_u = read_thread_arg_str(3)
+            let ov_opt: Option<str> = if ov_s.is_empty() { .None } else { .Some(ov_s) }
+            let def_opt: Option<str> = if def_s.is_empty() { .None } else { .Some(def_s) }
+            return coordinator_run(u1, i1, ov_opt, def_opt, demo_u)
+        }
+        if kind == THREAD_PAM_SOCK {
+            let rt_dir = read_thread_arg_str(1)
+            return pam_sock_server_run(rt_dir, i1, i2 != 0)
+        }
+        if kind == THREAD_PAM_CLIENT {
+            pam_client_run(i1, u1, i2)
+            return 0
+        }
+        if kind == THREAD_POLKIT {
+            let bus_path = read_thread_arg_str(1)
+            let sid_s = read_thread_arg_str(2)
+            let locale = read_thread_arg_str(3)
+            let sid_opt: Option<str> = if sid_s.is_empty() { .None } else { .Some(sid_s) }
+            return polkit_service_run(bus_path, sid_opt, locale, i1)
+        }
+        if kind == THREAD_POLKIT_WAITER {
+            return polkit_waiter_run(u1, u2, i1, i2)
+        }
+        if kind == THREAD_HELPER {
+            let user = read_thread_arg_str(1)
+            let cookie = read_thread_arg_str(2)
+            let sock_ov = read_thread_arg_str(3)
+            let harg = HelperWorkerArg {
+                prompt_id: u1,
+                cancel_id: u2,
+                username: user,
+                cookie: cookie,
+                socket_override: if sock_ov.is_empty() { .None } else { .Some(sock_ov) },
+            }
+            helper_worker_run(harg)
+            return 0
+        }
+        0
+    }
+}
+
+priv fn default_user_theme_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return .Some("${t}/rootgate/theme.css")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return .Some("${t}/.config/rootgate/theme.css")
+        }
+    }
+    .None
+}
+
+priv fn resolve_runtime_dir(uid: u32) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+        let t = dir.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let uid_s: str = ""
+    std.text.push_u64(mut uid_s, uid.to_u64())
+    "/run/user/${uid_s}"
+}
+
+priv fn current_locale() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LC_MESSAGES") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    if std.sys.Env.var("LC_ALL") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    if std.sys.Env.var("LANG") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    "en_US.UTF-8"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, AgentSys, UiBridge } {
+        let raw_args = std.os.args()
+        let action = core.parse_cli_args(raw_args.view_of()) catch {
+            core.CliError { message } => {
+                std.sys.Stdio.eprintln("rootgate-agent: ${message}")
+                return 2
+            }
+        }
+
+        let config = match action {
+            core.CliAction.ShowHelp => {
+                let hb = std.bytes.of_str(core.cli_help_text())
+                if (try std.sys.Stdio.write_out(hb.view_of())).is_err() {
+                    return 1
+                }
+                return 0
+            }
+            core.CliAction.ShowVersion => {
+                let vb = std.bytes.of_str(core.cli_version_text())
+                if (try std.sys.Stdio.write_out(vb.view_of())).is_err() {
+                    return 1
+                }
+                return 0
+            }
+            core.CliAction.Run(c) => c
+        }
+
+        if !config.demo {
+            AgentSys.harden_process()
+        }
+
+        let app_id = if config.demo {
+            "dev.xenoo.RootgateAgent.Demo"
+        } else {
+            "dev.xenoo.RootgateAgent"
+        }
+
+        let shutdown_r: i32 = -1
+        let shutdown_w: i32 = -1
+        if AgentSys.pipe_create(mut shutdown_r, mut shutdown_w) != 0 {
+            std.sys.Stdio.eprintln("rootgate-agent: failed to create shutdown pipe")
+            return 1
+        }
+
+        let empty: Vec<u8> = []
+        let sig_h: u64 = 0
+        let sock_h: u64 = 0
+        let polkit_h: u64 = 0
+
+        if !config.demo {
+            let sig_fd = AgentSys.install_signals()
+            if sig_fd >= 0 {
+                sig_h = AgentSys.thread_spawn(
+                    THREAD_SIGNAL,
+                    0,
+                    0,
+                    sig_fd,
+                    shutdown_r,
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                )
+            }
+
+            let uid = AgentSys.getuid()
+            let rt_dir = resolve_runtime_dir(uid)
+            let rt_b = std.bytes.of_str(rt_dir)
+            sock_h = AgentSys.thread_spawn(
+                THREAD_PAM_SOCK,
+                0,
+                0,
+                shutdown_r,
+                1,
+                rt_b.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+                empty.view_of(),
+            )
+
+            let bus_b = std.bytes.of_str(SYSTEM_DBUS_PATH)
+            let sid_s = std.sys.Env.var("XDG_SESSION_ID") ?? ""
+            let sid_b = std.bytes.of_str(sid_s)
+            let loc = current_locale()
+            let loc_b = std.bytes.of_str(loc)
+            polkit_h = AgentSys.thread_spawn(
+                THREAD_POLKIT,
+                0,
+                0,
+                shutdown_r,
+                0,
+                bus_b.view_of(),
+                sid_b.view_of(),
+                loc_b.view_of(),
+                empty.view_of(),
+            )
+        }
+
+        let demo_flags: i32 = (if config.demo { 1 } else { 0 }) | (if config.demo_password { 2 } else { 0 })
+        let ov_s = config.theme ?? ""
+        let def_s = default_user_theme_path() ?? ""
+        let demo_u = std.sys.Env.var("USER") ?? "root"
+        let ov_b = std.bytes.of_str(ov_s)
+        let def_b = std.bytes.of_str(def_s)
+        let du_b = std.bytes.of_str(demo_u)
+
+        let coord_h = AgentSys.thread_spawn(
+            THREAD_COORDINATOR,
+            config.guard_ms,
+            0,
+            demo_flags,
+            0,
+            ov_b.view_of(),
+            def_b.view_of(),
+            du_b.view_of(),
+            empty.view_of(),
+        )
+
+        let app_b = std.bytes.of_str(app_id)
+        let gtk_exit = UiBridge.run(app_b.view_of(), if config.demo { 1 } else { 0 })
+
+        AgentSys.pipe_wake(shutdown_w)
+        push_quit(0)
+
+        let dummy_res: Vec<u8> = Vec.filled(8, 0u8)
+        let dummy_len: i64 = 0
+        let coord_code = if coord_h != 0 {
+            AgentSys.thread_join(coord_h, mut dummy_res.items.slice_mut(0, 8), mut dummy_len)
+        } else {
+            1
+        }
+        if polkit_h != 0 {
+            let _ = AgentSys.thread_join(polkit_h, mut dummy_res.items.slice_mut(0, 8), mut dummy_len)
+        }
+        if sock_h != 0 {
+            let _ = AgentSys.thread_join(sock_h, mut dummy_res.items.slice_mut(0, 8), mut dummy_len)
+        }
+        if sig_h != 0 {
+            let _ = AgentSys.thread_join(sig_h, mut dummy_res.items.slice_mut(0, 8), mut dummy_len)
+        }
+
+        AgentSys.close_fd(shutdown_r)
+        AgentSys.close_fd(shutdown_w)
+
+        let final_code = if coord_code != 0 { coord_code } else { gtk_exit }
+        if final_code < 0 || final_code > 255 { 1 } else { final_code.to_u8() }
+    }
+}

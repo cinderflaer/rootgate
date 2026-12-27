@@ -1,0 +1,47 @@
+namespace agent
+
+// Integration tests for agent runtime: helper socket exchange, cancel handle, and theme resolution.
+
+test "cancel handle sets flag and unblocks waiting prompt" {
+    provide { AgentSys } {
+        let cid = AgentSys.cancel_create()
+        assert cid != 0
+        assert AgentSys.cancel_is_set(cid) == 0
+        AgentSys.cancel_trigger(cid)
+        assert AgentSys.cancel_is_set(cid) != 0
+        let buf: Vec<u8> = Vec.filled(64, 0u8)
+        let n = AgentSys.cancel_wait_prompt(cid, mut buf.items.slice_mut(0, 64))
+        assert n == -1
+        AgentSys.cancel_free(cid)
+    }
+}
+
+test "ticket create resolve and wait round-trips decision and reason" {
+    provide { AgentSys } {
+        let tid = AgentSys.ticket_create()
+        assert tid != 0
+        let rb = std.bytes.of_str("Denied by user")
+        AgentSys.ticket_resolve(tid, DECISION_USER_DENIED, rb.view_of())
+        let out: Vec<u8> = Vec.filled(128, 0u8)
+        let rlen: i64 = 0
+        let dec = AgentSys.ticket_wait(tid, -1, -1, mut out.items.slice_mut(0, 128), mut rlen)
+        assert dec == DECISION_USER_DENIED
+        assert rlen > 0
+        let reason = core.decode_utf8_lossy(out.view_of()[0..rlen.to_u64()])
+        assert reason == "Denied by user"
+        AgentSys.ticket_free(tid)
+    }
+}
+
+test "theme resolver falls back to bundled default css" {
+    provide { AgentSys } {
+        let css = resolve_theme_css(.Some("/nonexistent/rootgate/theme.css"), .None)
+        assert css.contains("window.rootgate-backdrop")
+        assert css.contains(".rootgate-card")
+        assert css.contains("button.rootgate-allow")
+    }
+}
+
+test "strip backticks removes backticks cleanly" {
+    assert strip_backticks("Run `gparted` as root") == "Run gparted as root"
+}

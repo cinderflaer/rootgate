@@ -1,0 +1,149 @@
+namespace core
+
+// Pure Blood unit tests for helper_proto, pam_sock_proto, cli, and prompt_state.
+
+test "parses consent challenge and rejects malformed nonce" {
+    let valid = "PAM_PROMPT_ECHO_OFF ROOTGATE_CONSENT_V1:0123456789abcdef0123456789abcdef\n"
+    assert parse_helper_line(valid) == .Some(HelperEvent.ConsentChallenge("0123456789abcdef0123456789abcdef"))
+
+    let bad_short = "PAM_PROMPT_ECHO_OFF ROOTGATE_CONSENT_V1:abcd\n"
+    assert parse_helper_line(bad_short) == .Some(HelperEvent.Prompt {
+        message: "ROOTGATE_CONSENT_V1:abcd",
+        echo: false,
+    })
+
+    let bad_chars = "PAM_PROMPT_ECHO_OFF ROOTGATE_CONSENT_V1:0123456789abcdefXYZ!\n"
+    assert parse_helper_line(bad_chars) == .Some(HelperEvent.Prompt {
+        message: "ROOTGATE_CONSENT_V1:0123456789abcdefXYZ!",
+        echo: false,
+    })
+}
+
+test "parses standard pam helper lines" {
+    assert parse_helper_line("SUCCESS\n") == .Some(HelperEvent.Success)
+    assert parse_helper_line("FAILURE\r\n") == .Some(HelperEvent.Failure)
+    assert parse_helper_line("PAM_PROMPT_ECHO_OFF Password: \n") == .Some(HelperEvent.Prompt {
+        message: "Password:",
+        echo: false,
+    })
+    assert parse_helper_line("PAM_PROMPT_ECHO_ON OTP: \n") == .Some(HelperEvent.Prompt {
+        message: "OTP:",
+        echo: true,
+    })
+    assert parse_helper_line("PAM_ERROR_MSG Authentication\\x20failed\n") == .Some(HelperEvent.Error("Authentication failed"))
+    assert parse_helper_line("PAM_TEXT_INFO Touch\\x20key\\tnow\n") == .Some(HelperEvent.Info("Touch key\tnow"))
+}
+
+test "extracts command summary from polkit details" {
+    let details: Map<str, str> = Map.new()
+    details.insert("program", "/usr/bin/gparted")
+    assert extract_command_summary(details) == .Some("/usr/bin/gparted")
+    details.insert("command_line", "/usr/bin/gparted /dev/nvme0n1")
+    assert extract_command_summary(details) == .Some("/usr/bin/gparted /dev/nvme0n1")
+}
+
+test "parses valid sudo pam socket request and rejects invalid ones" {
+    let raw = "ROOTGATE_PAM_V1\nservice=sudo\nuser=cinder\ncommand=sudo gparted /dev/nvme0n1\nnonce=0123456789abcdef0123456789abcdef\n\n"
+    let req = parse_pam_socket_request(raw) catch { PamSockParseError { .. } => {
+        assert false
+        return
+    } }
+    assert req.service == "sudo"
+    assert req.user == "cinder"
+    assert req.command == .Some("sudo gparted /dev/nvme0n1")
+    assert req.nonce == "0123456789abcdef0123456789abcdef"
+
+    let bad_hdr = "BAD_HDR\nservice=sudo\nuser=cinder\nnonce=0123456789abcdef0123456789abcdef\n\n"
+    assert (try parse_pam_socket_request(bad_hdr)).is_err()
+
+    let bad_nonce = "ROOTGATE_PAM_V1\nservice=sudo\nuser=cinder\nnonce=short\n\n"
+    assert (try parse_pam_socket_request(bad_nonce)).is_err()
+}
+
+test "cli parser clamps production guard_ms and supports demo flags" {
+    let args1: Vec<str> = ["--guard-ms", "10", "--theme", "/tmp/t.css"]
+    let act1 = parse_cli_args(args1.view_of()) catch { CliError { .. } => {
+        assert false
+        return
+    } }
+    assert act1 == CliAction.Run(CliConfig {
+        theme: .Some("/tmp/t.css"),
+        guard_ms: 100,
+        demo: false,
+        demo_password: false,
+    })
+
+    let args2: Vec<str> = ["--demo-password", "--guard-ms", "0"]
+    let act2 = parse_cli_args(args2.view_of()) catch { CliError { .. } => {
+        assert false
+        return
+    } }
+    assert act2 == CliAction.Run(CliConfig {
+        theme: .None,
+        guard_ms: 0,
+        demo: true,
+        demo_password: true,
+    })
+
+    let help_args: Vec<str> = ["--help"]
+    assert (try parse_cli_args(help_args.view_of())).ok() == .Some(CliAction.ShowHelp)
+    let bad_args: Vec<str> = ["--nope"]
+    assert (try parse_cli_args(bad_args.view_of())).is_err()
+}
+
+test "prompt scheduler stacks concurrent sudo requests and enforces burst grace" {
+    let sched = PromptScheduler.new()
+    let r1 = AuthRequest {
+        kind: AuthKind.DirectPam { service: "sudo" },
+        action_id: "pam.sudo",
+        message: "msg",
+        command: .Some("sudo id"),
+        cookie: "pam:1",
+        target_user: "cinder",
+    }
+    let e1 = sched.submit(move r1, 1000)
+    assert e1 is SubmitEffect.PresentNew { prompt_id: 1, .. }
+
+    let r2 = AuthRequest {
+        kind: AuthKind.DirectPam { service: "sudo" },
+        action_id: "pam.sudo",
+        message: "msg",
+        command: .Some("sudo ls"),
+        cookie: "pam:2",
+        target_user: "cinder",
+    }
+    let e2 = sched.submit(move r2, 1050)
+    assert e2 == SubmitEffect.StackOntoActive {
+        prompt_id: 1,
+        index: 2,
+        command_text: "sudo ls",
+        total_count: 2,
+    }
+
+    let fin = sched.finish_active(1, true, 1200)
+    assert fin.settled_cookies.len() == 2
+    assert fin.settled_cookies[0] == "pam:1"
+    assert fin.settled_cookies[1] == "pam:2"
+
+    // Within 1500ms burst grace -> auto-approved.
+    let r3 = AuthRequest {
+        kind: AuthKind.DirectPam { service: "sudo" },
+        action_id: "pam.sudo",
+        message: "msg",
+        command: .Some("sudo whoami"),
+        cookie: "pam:3",
+        target_user: "cinder",
+    }
+    assert sched.submit(move r3, 2500) == SubmitEffect.AutoApprovedGrace { cookie: "pam:3" }
+
+    // After 1500ms -> presents new overlay.
+    let r4 = AuthRequest {
+        kind: AuthKind.DirectPam { service: "sudo" },
+        action_id: "pam.sudo",
+        message: "msg",
+        command: .Some("sudo uname"),
+        cookie: "pam:4",
+        target_user: "cinder",
+    }
+    assert sched.submit(move r4, 3000) is SubmitEffect.PresentNew { prompt_id: 2, .. }
+}

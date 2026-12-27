@@ -1,0 +1,89 @@
+namespace core
+
+// Pure Blood CLI argument parser for rootgate-agent.
+
+pub const ROOTGATE_VERSION: str = "0.1.0"
+pub const DEFAULT_GUARD_MS: u64 = 300
+pub const MIN_PRODUCTION_GUARD_MS: u64 = 100
+
+@derive(Eq)
+pub enum CliAction {
+    Run(CliConfig)
+    ShowHelp
+    ShowVersion
+}
+
+@derive(Eq)
+pub struct CliConfig {
+    pub theme: Option<str>
+    pub guard_ms: u64
+    pub demo: bool
+    pub demo_password: bool
+}
+
+@derive(Eq)
+pub struct CliError {
+    pub message: str
+}
+
+pub fn parse_cli_args(args: [str]) -> CliAction fails { CliError } {
+    let theme: Option<str> = .None
+    let guard_ms: u64 = DEFAULT_GUARD_MS
+    let demo = false
+    let demo_password = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--theme" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "--theme requires a file path" }
+            }
+            theme = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--guard-ms" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "--guard-ms requires a millisecond value" }
+            }
+            let raw = args[i + 1]
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid --guard-ms value: ${raw}" }
+                std.Overflow { .. } => fail CliError { message: "invalid --guard-ms value: ${raw}" }
+            }
+            guard_ms = parsed
+            i += 2
+        } else if arg == "--demo" {
+            demo = true
+            i += 1
+        } else if arg == "--demo-password" {
+            demo = true
+            demo_password = true
+            i += 1
+        } else if arg == "-h" || arg == "--help" {
+            return CliAction.ShowHelp
+        } else if arg == "-V" || arg == "--version" {
+            return CliAction.ShowVersion
+        } else {
+            fail CliError { message: "unknown argument: ${arg}" }
+        }
+    }
+
+    if !demo && guard_ms < MIN_PRODUCTION_GUARD_MS {
+        guard_ms = MIN_PRODUCTION_GUARD_MS
+    }
+
+    CliAction.Run(CliConfig {
+        theme: theme,
+        guard_ms: guard_ms,
+        demo: demo,
+        demo_password: demo_password,
+    })
+}
+
+pub fn cli_version_text() -> str {
+    "rootgate-agent ${ROOTGATE_VERSION}\n"
+}
+
+pub fn cli_help_text() -> str {
+    "rootgate-agent ${ROOTGATE_VERSION} — stylizable Windows-UAC-style Polkit authentication agent\n\nUSAGE:\n\trootgate-agent [OPTIONS]\n\nOPTIONS:\n\t--theme <PATH>     Load custom GTK4 CSS theme (default: ~/.config/rootgate/theme.css)\n\t--guard-ms <MS>    Anti-accidental-click delay on Allow button (default: 300, min: 100)\n\t--demo             Show a preview UAC overlay immediately (no root required)\n\t--demo-password    Show a preview UAC overlay in password-fallback mode\n\t-V, --version      Print version\n\t-h, --help         Print this help\n"
+}

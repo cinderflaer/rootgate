@@ -1,0 +1,276 @@
+namespace agent
+
+// FFI declarations and safe Blood wrappers for agent Linux runtime and GTK4 UI bridge.
+
+priv const EV_BEGIN_AUTH: i32 = 1
+priv const EV_CANCEL_AUTH: i32 = 2
+priv const EV_UI_ALLOW: i32 = 3
+priv const EV_UI_DENY: i32 = 4
+priv const EV_UI_SUBMIT: i32 = 5
+priv const EV_HELPER_PROMPT: i32 = 6
+priv const EV_HELPER_STATUS: i32 = 7
+priv const EV_HELPER_DONE: i32 = 8
+priv const EV_QUIT: i32 = 9
+
+priv const DECISION_APPROVED: i32 = 1
+priv const DECISION_USER_DENIED: i32 = 2
+priv const DECISION_ABORTED: i32 = 3
+priv const WAIT_PEER_EOF: i32 = 4
+priv const WAIT_CANCELLED: i32 = 5
+
+priv const THREAD_SIGNAL: i32 = 1
+priv const THREAD_COORDINATOR: i32 = 2
+priv const THREAD_PAM_SOCK: i32 = 3
+priv const THREAD_PAM_CLIENT: i32 = 4
+priv const THREAD_POLKIT: i32 = 5
+priv const THREAD_POLKIT_WAITER: i32 = 6
+priv const THREAD_HELPER: i32 = 7
+
+priv const HELPER_RES_SUCCESS: i32 = 0
+priv const HELPER_RES_CANCELLED: i32 = 1
+priv const HELPER_RES_FAILURE: i32 = 2
+priv const HELPER_RES_ERROR: i32 = 3
+
+priv extern service AgentSys {
+    fn volatile_zero(mut buf: [u8]) = "rg_sys_volatile_zero"
+    fn harden_process() = "rg_sys_harden_process"
+    fn getuid() -> u32 = "rg_sys_getuid"
+    fn monotonic_ms() -> u64 = "rg_sys_monotonic_ms"
+    fn lookup_username(uid: u32, mut out: [u8]) -> i64 = "rg_sys_lookup_username"
+    fn path_exists(path: [u8]) -> i32 = "rg_sys_path_exists"
+    fn install_signals() -> i32 = "rg_sys_install_signals"
+    fn pipe_create(mut out_r: i32, mut out_w: i32) -> i32 = "rg_sys_pipe_create"
+    fn pipe_wake(write_fd: i32) = "rg_sys_pipe_wake"
+    fn unix_connect(path: [u8], rtimeout_ms: i32, wtimeout_ms: i32) -> i32 = "rg_sys_unix_connect"
+    fn bind_pam_socket(
+        dir: [u8],
+        lock: [u8],
+        sock: [u8],
+        mut out_lock_fd: i32,
+    ) -> i32 = "rg_sys_bind_pam_socket"
+    fn cleanup_pam_socket(sock: [u8], listen_fd: i32, lock_fd: i32) = "rg_sys_cleanup_pam_socket"
+    fn unix_accept(listen_fd: i32, shutdown_fd: i32, mut out_peer_uid: u32) -> i32 = "rg_sys_unix_accept"
+    fn poll_two(fd1: i32, fd2: i32, timeout_ms: i32) -> i32 = "rg_sys_poll_two"
+    fn write_all(fd: i32, buf: [u8]) -> i32 = "rg_sys_write_all"
+    fn read_exact(fd: i32, mut buf: [u8]) -> i32 = "rg_sys_read_exact"
+    fn read_line(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 = "rg_sys_read_line"
+    fn shutdown_fd(fd: i32) = "rg_sys_shutdown_fd"
+    fn close_fd(fd: i32) = "rg_sys_close_fd"
+    fn spawn_helper(
+        path: [u8],
+        user: [u8],
+        mut out_stdin_fd: i32,
+        mut out_stdout_fd: i32,
+        mut out_pid: i32,
+    ) -> i32 = "rg_sys_spawn_helper"
+    fn kill_reap(pid: i32) = "rg_sys_kill_reap"
+
+    fn ev_push_full(
+        kind: i32,
+        id: u64,
+        flag: i32,
+        aux: i32,
+        s1: [u8],
+        s2: [u8],
+        s3: [u8],
+        s4: [u8],
+        s5: [u8],
+    ) = "rg_sys_ev_push_full"
+    fn ev_pop(mut out_id: u64, mut out_flag: i32, mut out_aux: i32) -> i32 = "rg_sys_ev_pop"
+    fn ev_str(slot: i32, mut out: [u8]) -> i64 = "rg_sys_ev_str"
+    fn ev_clear_secret(slot: i32) = "rg_sys_ev_clear_secret"
+
+    fn ticket_create() -> u64 = "rg_sys_ticket_create"
+    fn ticket_resolve(id: u64, decision: i32, reason: [u8]) = "rg_sys_ticket_resolve"
+    fn ticket_wait(
+        id: u64,
+        peer_eof_fd: i32,
+        cancel_fd: i32,
+        mut out_reason: [u8],
+        mut out_rlen: i64,
+    ) -> i32 = "rg_sys_ticket_wait"
+    fn ticket_free(id: u64) = "rg_sys_ticket_free"
+
+    fn cancel_create() -> u64 = "rg_sys_cancel_create"
+    fn cancel_is_set(id: u64) -> i32 = "rg_sys_cancel_is_set"
+    fn cancel_bind_fd(id: u64, fd: i32) = "rg_sys_cancel_bind_fd"
+    fn cancel_bind_pid(id: u64, pid: i32) = "rg_sys_cancel_bind_pid"
+    fn cancel_unbind_fd(id: u64) = "rg_sys_cancel_unbind_fd"
+    fn cancel_unbind_pid(id: u64) = "rg_sys_cancel_unbind_pid"
+    fn cancel_trigger(id: u64) = "rg_sys_cancel_trigger"
+    fn cancel_supply_prompt(id: u64, has_val: i32, val: [u8]) = "rg_sys_cancel_supply_prompt"
+    fn cancel_wait_prompt(id: u64, mut out: [u8]) -> i64 = "rg_sys_cancel_wait_prompt"
+    fn cancel_free(id: u64) = "rg_sys_cancel_free"
+
+    fn read_file(path: [u8], mut out: [u8]) -> i64 = "rg_sys_read_file"
+    fn eprintln(msg: [u8]) = "rg_sys_eprintln"
+    fn thread_spawn(
+        kind: i32,
+        u1: u64,
+        u2: u64,
+        i1: i32,
+        i2: i32,
+        s1: [u8],
+        s2: [u8],
+        s3: [u8],
+        s4: [u8],
+    ) -> u64 = "rg_sys_thread_spawn"
+    fn thread_arg_str(idx: i32, mut out: [u8]) -> i64 = "rg_sys_thread_arg_str"
+    fn thread_set_result_str(s: [u8]) = "rg_sys_thread_set_result_str"
+    fn thread_is_done(handle: u64) -> i32 = "rg_sys_thread_is_done"
+    fn thread_join(handle: u64, mut out_res: [u8], mut out_rlen: i64) -> i32 = "rg_sys_thread_join"
+}
+
+priv extern service UiBridge {
+    fn run(app_id: [u8], is_demo: i32) -> i32 = "rg_ui_run"
+    fn load_css(css: [u8]) = "rg_ui_load_css"
+    fn present(
+        prompt_id: u64,
+        guard_ms: u64,
+        show_password: i32,
+        badge: [u8],
+        headline: [u8],
+        message: [u8],
+        detail_key: [u8],
+        detail_val: [u8],
+        user: [u8],
+        cmd_text: [u8],
+        allow_lbl: [u8],
+        deny_lbl: [u8],
+    ) = "rg_ui_present"
+    fn stack_row(
+        prompt_id: u64,
+        guard_ms: u64,
+        idx_lbl: [u8],
+        cmd_text: [u8],
+        badge: [u8],
+        allow_lbl: [u8],
+        deny_lbl: [u8],
+    ) = "rg_ui_stack_row"
+    fn remove_stack_row(
+        prompt_id: u64,
+        row_pos: u64,
+        badge: [u8],
+        allow_lbl: [u8],
+        deny_lbl: [u8],
+    ) = "rg_ui_remove_stack_row"
+    fn show_input(prompt_id: u64, label: [u8], echo_on: i32) = "rg_ui_show_input"
+    fn set_status(prompt_id: u64, msg: [u8], is_error: i32) = "rg_ui_set_status"
+    fn set_busy(prompt_id: u64, msg: [u8]) = "rg_ui_set_busy"
+    fn set_retry(prompt_id: u64, msg: [u8]) = "rg_ui_set_retry"
+    fn close() = "rg_ui_close"
+    fn quit() = "rg_ui_quit"
+}
+
+priv fn zero_bytes(mut buf: std.bytes.Bytes) needs { AgentSys } {
+    if !buf.is_empty() {
+        let n = buf.len()
+        AgentSys.volatile_zero(mut buf.slice_mut(0, n))
+    }
+}
+
+priv fn lookup_username(uid: u32) -> Option<str> needs { AgentSys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = AgentSys.lookup_username(uid, mut buf.items.slice_mut(0, 256))
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn read_ev_str(slot: i32) -> str needs { AgentSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = AgentSys.ev_str(slot, mut buf.items.slice_mut(0, 4096))
+    if n <= 0 {
+        return ""
+    }
+    core.decode_utf8_lossy(buf.view_of()[0..n.to_u64()])
+}
+
+priv fn read_ev_secret_bytes(slot: i32) -> std.bytes.Bytes needs { AgentSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = AgentSys.ev_str(slot, mut buf.items.slice_mut(0, 4096))
+    AgentSys.ev_clear_secret(slot)
+    let out = std.bytes.Bytes.new()
+    if n > 0 {
+        out.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+    AgentSys.volatile_zero(mut buf.items.slice_mut(0, 4096))
+    out
+}
+
+priv fn push_begin_auth(ticket_id: u64, req: core.AuthRequest) needs { AgentSys } {
+    let is_direct: i32 = match req.kind {
+        core.AuthKind.DirectPam { .. } => 1
+        core.AuthKind.Polkit => 0
+    }
+    let service_or_action = match req.kind {
+        core.AuthKind.DirectPam { service } => service.clone()
+        core.AuthKind.Polkit => req.action_id.clone()
+    }
+    let cmd = if req.command is .Some(c) { c.clone() } else { "" }
+    let b1 = std.bytes.of_str(service_or_action)
+    let b2 = std.bytes.of_str(req.message)
+    let b3 = std.bytes.of_str(cmd)
+    let b4 = std.bytes.of_str(req.cookie)
+    let b5 = std.bytes.of_str(req.target_user)
+    AgentSys.ev_push_full(
+        EV_BEGIN_AUTH,
+        ticket_id,
+        is_direct,
+        0,
+        b1.view_of(),
+        b2.view_of(),
+        b3.view_of(),
+        b4.view_of(),
+        b5.view_of(),
+    )
+}
+
+priv fn push_cancel_auth(cookie: str) needs { AgentSys } {
+    let b1 = std.bytes.of_str(cookie)
+    let empty: Vec<u8> = []
+    AgentSys.ev_push_full(
+        EV_CANCEL_AUTH,
+        0,
+        0,
+        0,
+        b1.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+    )
+}
+
+priv fn read_thread_arg_str(slot: i32) -> str needs { AgentSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = AgentSys.thread_arg_str(slot, mut buf.items.slice_mut(0, 4096))
+    if n <= 0 {
+        return ""
+    }
+    core.decode_utf8_lossy(buf.view_of()[0..n.to_u64()])
+}
+
+priv fn eprint_line(msg: str) needs { AgentSys } {
+    let b = std.bytes.of_str(msg)
+    AgentSys.eprintln(b.view_of())
+}
+
+priv fn push_quit(exit_code: i32) needs { AgentSys } {
+    let empty: Vec<u8> = []
+    AgentSys.ev_push_full(
+        EV_QUIT,
+        0,
+        exit_code,
+        0,
+        empty.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+    )
+}

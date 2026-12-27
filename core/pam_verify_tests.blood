@@ -1,0 +1,171 @@
+namespace core
+
+// Pure Blood unit tests for pam_verify (mirrors crates/pam-rootgate/src/verify.rs + extras).
+
+priv fn bytes_with_nuls(parts: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        b.push_str(parts[i])
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "parses valid pam config" {
+    let args: Vec<str> = [
+        "mode=socket",
+        "agent_exe=/run/current-system/sw/bin/rootgate-agent",
+        "group=wheel",
+        "service=polkit-1,sudo",
+        "cgroup_suffix=/rootgate-agent.service",
+        "debug",
+    ]
+    let cfg = PamConfig.parse(args.view_of()) catch { VerifyError { .. } => {
+        assert false
+        return
+    } }
+
+    assert cfg.mode == AuthMode.Socket
+    assert cfg.agent_exe == "/run/current-system/sw/bin/rootgate-agent"
+    assert cfg.allowed_group == "wheel"
+    assert cfg.cgroup_suffix == .Some("/rootgate-agent.service")
+    assert cfg.allows_service("polkit-1")
+    assert cfg.allows_service("sudo")
+    assert !cfg.allows_service("login")
+    assert cfg.debug
+}
+
+test "rejects invalid pam config options" {
+    let cases: Vec<Vec<str>> = [
+        ["group=wheel"],
+        ["agent_exe=relative/path"],
+        ["agent_exe=/bin/foo", "group=wheel bad"],
+        ["agent_exe=/bin/foo", "cgroup_suffix=relative"],
+        ["agent_exe=/bin/foo", "mode=invalid"],
+        ["agent_exe=/bin/foo", "unknown=1"],
+    ]
+    for i in 0..cases.len() {
+        let res = try PamConfig.parse(cases[i].view_of())
+        assert res.is_err()
+    }
+}
+
+test "constant time equality and hex encoding" {
+    assert constant_time_eq(std.bytes.of_str("CONSENT_OK:abcd").view_of(), std.bytes.of_str("CONSENT_OK:abcd").view_of())
+    assert !constant_time_eq(std.bytes.of_str("CONSENT_OK:abcd").view_of(), std.bytes.of_str("CONSENT_OK:abce").view_of())
+    assert !constant_time_eq(std.bytes.of_str("short").view_of(), std.bytes.of_str("longer").view_of())
+
+    let sample: Vec<u8> = [0x01, 0x23, 0xab, 0xef]
+    let hex = encode_hex_lower(sample.view_of())
+    assert hex == "0123abef"
+    assert expected_response(hex) == "CONSENT_OK:0123abef"
+}
+
+test "environ checker enforces trusted paths and blocks cwd and injection" {
+    let clean = bytes_with_nuls([
+        "PATH=/usr/bin",
+        "GDK_BACKEND=wayland",
+        "LD_LIBRARY_PATH=/run/opengl-driver/lib:/nix/store/abc-lib/lib",
+        "LD_PRELOAD=",
+    ])
+    assert environ_is_clean(clean.view_of())
+
+    let clean_fhs = bytes_with_nuls([
+        "GDK_BACKEND=wayland",
+        "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+        "LIBGL_DRIVERS_PATH=/usr/lib/dri",
+        "GIO_EXTRA_MODULES=/usr/lib/gio/modules",
+    ])
+    assert environ_is_clean(clean_fhs.view_of())
+
+    let bad_cases: Vec<str> = [
+        "LD_LIBRARY_PATH=:/nix/store/abc/lib",
+        "LD_LIBRARY_PATH=/nix/store/abc/lib:",
+        "LD_LIBRARY_PATH=/nix/store/a::/nix/store/b",
+        "LD_PRELOAD=/tmp/evil.so",
+        "LD_LIBRARY_PATH=/tmp/evil",
+        "LD_LIBRARY_PATH=/nix/store/../tmp/evil",
+        "LD_LIBRARY_PATH=/usr/lib/../tmp/evil",
+        "LD_LIBRARY_PATH=/usr/lib/;/tmp/evil",
+        "LD_LIBRARY_PATH=/usr/lib/;",
+        "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/fake",
+        "GDK_BACKEND=broadway",
+        "GTK4_MODULES=evil",
+        "GIO_EXTRA_MODULES=/home/user/evil",
+    ]
+    for i in 0..bad_cases.len() {
+        let env = bytes_with_nuls([bad_cases[i].clone()])
+        assert !environ_is_clean(env.view_of())
+    }
+}
+
+test "status cgroup and session checks" {
+    let ok_status = "Name:\trootgate-agent\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n"
+    assert status_matches_uid_and_untraced(ok_status, 1000)
+    assert !status_matches_uid_and_untraced(ok_status, 1001)
+
+    let traced = "Name:\trootgate-agent\nTracerPid:\t4242\nUid:\t1000\t1000\t1000\t1000\n"
+    assert !status_matches_uid_and_untraced(traced, 1000)
+
+    let cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/rootgate-agent.service\n"
+    assert cgroup_matches_suffix(cg, "/rootgate-agent.service")
+    assert !cgroup_matches_suffix(cg, "/other.service")
+    assert cgroup_belongs_to_user_manager(cg, 1000)
+    assert !cgroup_belongs_to_user_manager(cg, 1001)
+
+    let wayland_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=wayland\nCLASS=user\n"
+    assert session_is_local_active_graphical(wayland_session, 1000)
+    assert !session_is_local_active_graphical(wayland_session, 1001)
+
+    let manager_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=unspecified\nCLASS=manager\n"
+    assert !session_is_local_active_graphical(manager_session, 1000)
+    assert session_is_local_user_manager(manager_session, 1000)
+    assert !session_is_local_user_manager(manager_session, 1001)
+
+    let user_meta = "NAME=arch\nSTATE=active\nDISPLAY=1\nSESSIONS=2 1\n"
+    assert extract_user_display_session(user_meta) == .Some("1")
+    assert extract_user_display_session("NAME=arch\nDISPLAY=\n") == .None
+
+    let ssh_session = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n"
+    assert !session_is_local_active_graphical(ssh_session, 1000)
+    assert !session_is_local_user_manager(ssh_session, 1000)
+
+    let vt_tty = "UID=1000\nACTIVE=1\nSTATE=active\nREMOTE=0\nTYPE=tty\nCLASS=user\n"
+    assert !session_is_local_active_graphical(vt_tty, 1000)
+    assert !session_is_local_user_manager(vt_tty, 1000)
+}
+
+test "cmdline formatting ignores spoofed argv0 and marks truncation" {
+    let spoofed = std.bytes.Bytes.new()
+    for _ in 0..600 {
+        spoofed.push_byte(0x41)
+    }
+    spoofed.push_byte(0)
+    spoofed.push_str("sh")
+    spoofed.push_byte(0)
+    spoofed.push_str("-c")
+    spoofed.push_byte(0)
+    spoofed.push_str("id")
+    spoofed.push_byte(0)
+    assert format_cmdline_args("sudo", spoofed.view_of()) == "sudo sh -c id"
+
+    let huge = std.bytes.Bytes.new()
+    huge.push_str("sudo")
+    huge.push_byte(0)
+    for _ in 0..700 {
+        huge.push_byte(0x78)
+    }
+    let formatted = format_cmdline_args("sudo", huge.view_of())
+    assert formatted.ends_with(" [truncated]")
+}
+
+test "binary metadata verification checks regular root non-writable" {
+    let ok = try verify_binary_metadata(BinaryStat { is_regular_file: true, uid: 0, mode: 0o755 })
+    assert ok.is_ok()
+    let non_root = try verify_binary_metadata(BinaryStat { is_regular_file: true, uid: 1000, mode: 0o755 })
+    assert non_root.is_err()
+    let group_w = try verify_binary_metadata(BinaryStat { is_regular_file: true, uid: 0, mode: 0o775 })
+    assert group_w.is_err()
+    let not_file = try verify_binary_metadata(BinaryStat { is_regular_file: false, uid: 0, mode: 0o755 })
+    assert not_file.is_err()
+}

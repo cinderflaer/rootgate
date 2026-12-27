@@ -1,0 +1,91 @@
+namespace core
+
+// Pure Blood PAM Unix socket consent protocol parser and formatter.
+
+pub const MAX_PAM_SOCKET_REQUEST_BYTES: u64 = 4096
+pub const MAX_CONCURRENT_PAM_CLIENTS: u64 = 16
+
+@derive(Eq)
+pub struct PamSocketRequest {
+    pub service: str
+    pub user: str
+    pub command: Option<str>
+    pub nonce: str
+}
+
+@derive(Eq)
+pub struct PamSockParseError {
+    pub reason: str
+}
+
+pub fn parse_pam_socket_request(raw: str) -> PamSocketRequest fails { PamSockParseError } {
+    let lines = raw.lines()
+    if lines.is_empty() {
+        fail PamSockParseError { reason: "empty PAM socket request" }
+    }
+    let header = lines[0].trim()
+    if header != SOCKET_PROTOCOL_HEADER {
+        fail PamSockParseError { reason: "unsupported PAM socket protocol header" }
+    }
+
+    let service: Option<str> = .None
+    let user: Option<str> = .None
+    let command: Option<str> = .None
+    let nonce: Option<str> = .None
+
+    for i in 1..lines.len() {
+        let line = trim_line_endings(lines[i])
+        if line.is_empty() {
+            break
+        }
+        if line.starts_with("service=") {
+            let v: view str = line[8..]
+            service = .Some(v.trim())
+        } else if line.starts_with("user=") {
+            let v: view str = line[5..]
+            user = .Some(v.trim())
+        } else if line.starts_with("command=") {
+            let v: view str = line[8..]
+            let trimmed = v.trim()
+            if !trimmed.is_empty() {
+                command = .Some(trimmed)
+            }
+        } else if line.starts_with("nonce=") {
+            let v: view str = line[6..]
+            nonce = .Some(v.trim())
+        }
+    }
+
+    let .Some(svc) = service else {
+        fail PamSockParseError { reason: "missing service field" }
+    }
+    if svc.is_empty() {
+        fail PamSockParseError { reason: "missing service field" }
+    }
+
+    let .Some(usr) = user else {
+        fail PamSockParseError { reason: "missing user field" }
+    }
+    if usr.is_empty() {
+        fail PamSockParseError { reason: "missing user field" }
+    }
+
+    let .Some(nc) = nonce else {
+        fail PamSockParseError { reason: "missing or invalid nonce" }
+    }
+    if !is_valid_nonce(nc) {
+        fail PamSockParseError { reason: "missing or invalid nonce" }
+    }
+
+    PamSocketRequest {
+        service: svc,
+        user: usr,
+        command: command,
+        nonce: nc,
+    }
+}
+
+pub fn format_pam_socket_request(req: PamSocketRequest) -> str {
+    let cmd = if req.command is .Some(c) { c.clone() } else { req.service.clone() }
+    "${SOCKET_PROTOCOL_HEADER}\nservice=${req.service}\nuser=${req.user}\ncommand=${cmd}\nnonce=${req.nonce}\n\n"
+}

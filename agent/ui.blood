@@ -1,0 +1,463 @@
+namespace agent
+
+// Blood Coordinator Thread: owns core.PromptScheduler, hot-reloads GTK4 CSS themes,
+// manages Polkit helper workers, resolves completion tickets, and drives UiBridge.
+
+priv fn read_theme_file(path: str) -> Option<str> needs { AgentSys } {
+    let pb = std.bytes.of_str(path)
+    let buf: Vec<u8> = Vec.filled(262144, 0u8)
+    let n = AgentSys.read_file(pb.view_of(), mut buf.items.slice_mut(0, 262144))
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn resolve_theme_css(
+    override_path: Option<str>,
+    default_user_path: Option<str>,
+) -> str needs { AgentSys } {
+    if override_path is .Some(path) {
+        if read_theme_file(path) is .Some(css) {
+            return css
+        }
+        eprint_line("rootgate-agent: failed to read theme '${path}', falling back to default")
+    } else if default_user_path is .Some(upath) {
+        if read_theme_file(upath) is .Some(css) {
+            return css
+        }
+    }
+    core.BUNDLED_DEFAULT_CSS
+}
+
+priv fn strip_backticks(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 0x60 {
+            out.push_byte(b)
+        }
+    }
+    core.decode_utf8_lossy(out.view_of())
+}
+
+priv fn present_overlay(
+    prompt_id: u64,
+    req: core.AuthRequest,
+    guard_ms: u64,
+    show_password: bool,
+    override_path: Option<str>,
+    default_user_path: Option<str>,
+) needs { AgentSys, UiBridge } {
+    let css = resolve_theme_css(override_path, default_user_path)
+    let css_b = std.bytes.of_str(css)
+    UiBridge.load_css(css_b.view_of())
+
+    let badge = core.badge_text_for(req.kind, 1)
+    let headline = core.headline_text_for(req.kind)
+    let cleaned_msg = strip_backticks(req.message)
+    let detail_key = match req.kind {
+        core.AuthKind.DirectPam { .. } => "Service"
+        core.AuthKind.Polkit => "Action"
+    }
+    let detail_val = match req.kind {
+        core.AuthKind.DirectPam { service } => service.clone()
+        core.AuthKind.Polkit => req.action_id.clone()
+    }
+    let cmd_text = if req.command is .Some(c) { c.clone() } else { "" }
+    let allow_lbl = if show_password { "Authenticate" } else { "Allow" }
+    let deny_lbl = "Deny"
+
+    let b_badge = std.bytes.of_str(badge)
+    let b_head = std.bytes.of_str(headline)
+    let b_msg = std.bytes.of_str(cleaned_msg)
+    let b_dk = std.bytes.of_str(detail_key)
+    let b_dv = std.bytes.of_str(detail_val)
+    let b_user = std.bytes.of_str(req.target_user)
+    let b_cmd = std.bytes.of_str(cmd_text)
+    let b_allow = std.bytes.of_str(allow_lbl)
+    let b_deny = std.bytes.of_str(deny_lbl)
+
+    UiBridge.present(
+        prompt_id,
+        guard_ms,
+        if show_password { 1 } else { 0 },
+        b_badge.view_of(),
+        b_head.view_of(),
+        b_msg.view_of(),
+        b_dk.view_of(),
+        b_dv.view_of(),
+        b_user.view_of(),
+        b_cmd.view_of(),
+        b_allow.view_of(),
+        b_deny.view_of(),
+    )
+}
+
+priv fn resolve_cookies(
+    mut tickets: Map<str, u64>,
+    cookies: [str],
+    decision: i32,
+    reason: str,
+) needs { AgentSys } {
+    let rb = std.bytes.of_str(reason)
+    for i in 0..cookies.len() {
+        let ck = cookies[i]
+        if tickets.remove(ck) is .Some(tid) {
+            AgentSys.ticket_resolve(tid, decision, rb.view_of())
+        }
+    }
+}
+
+priv fn coordinator_run(
+    guard_ms: u64,
+    demo_flags: i32,
+    theme_override: Option<str>,
+    default_user_theme: Option<str>,
+    demo_user: str,
+) -> i32 needs { AgentSys, UiBridge } {
+    let demo = (demo_flags & 1) != 0
+    let demo_password = (demo_flags & 2) != 0
+    let sched = core.PromptScheduler.new()
+    let tickets: Map<str, u64> = Map.new()
+    let active_cancel_id: u64 = 0
+    let exit_code: i32 = 0
+    let helper_handles: Vec<u64> = []
+    let dummy_buf: Vec<u8> = Vec.filled(8, 0u8)
+    let dummy_len: i64 = 0
+    defer {
+        if active_cancel_id != 0 {
+            AgentSys.cancel_trigger(active_cancel_id)
+        }
+        for i in 0..helper_handles.len() {
+            let _ = AgentSys.thread_join(helper_handles[i], mut dummy_buf.items.slice_mut(0, 8), mut dummy_len)
+        }
+    }
+
+    let init_css = resolve_theme_css(theme_override, default_user_theme)
+    let init_css_b = std.bytes.of_str(init_css)
+    UiBridge.load_css(init_css_b.view_of())
+
+    if demo {
+        let demo_req = core.AuthRequest {
+            kind: core.AuthKind.DirectPam { service: "sudo" },
+            action_id: "pam.sudo",
+            message: "A terminal command requested administrator privileges.",
+            command: .Some("sudo gparted /dev/nvme0n1"),
+            cookie: "demo-cookie",
+            target_user: demo_user.clone(),
+        }
+        let eff = sched.submit(move demo_req, AgentSys.monotonic_ms())
+        if eff is core.SubmitEffect.PresentNew { prompt_id, request } {
+            present_overlay(
+                prompt_id,
+                request,
+                guard_ms,
+                demo_password,
+                theme_override,
+                default_user_theme,
+            )
+        }
+    }
+
+    let empty: Vec<u8> = []
+    loop {
+        let ev_id: u64 = 0
+        let ev_flag: i32 = 0
+        let ev_aux: i32 = 0
+        let kind = AgentSys.ev_pop(mut ev_id, mut ev_flag, mut ev_aux)
+        let now_ms = AgentSys.monotonic_ms()
+
+        if kind == EV_BEGIN_AUTH {
+            let s1 = read_ev_str(1)
+            let s2 = read_ev_str(2)
+            let s3 = read_ev_str(3)
+            let s4 = read_ev_str(4)
+            let s5 = read_ev_str(5)
+            let req = core.AuthRequest {
+                kind: if ev_flag != 0 {
+                    core.AuthKind.DirectPam { service: s1.clone() }
+                } else {
+                    core.AuthKind.Polkit
+                },
+                action_id: if ev_flag != 0 { "pam.${s1}" } else { s1 },
+                message: s2,
+                command: if s3.is_empty() { .None } else { .Some(s3) },
+                cookie: s4.clone(),
+                target_user: s5,
+            }
+            tickets.insert(s4, ev_id)
+            let eff = sched.submit(move req, now_ms)
+            match eff {
+                core.SubmitEffect.PresentNew { prompt_id, request } => {
+                    present_overlay(
+                        prompt_id,
+                        request,
+                        guard_ms,
+                        false,
+                        theme_override,
+                        default_user_theme,
+                    )
+                }
+                core.SubmitEffect.StackOntoActive { prompt_id, index, command_text, total_count } => {
+                    let idx_s: str = "#"
+                    std.text.push_u64(mut idx_s, index)
+                    let active_kind = if sched.active is .Some(a) {
+                        a.primary_request.kind
+                    } else {
+                        core.AuthKind.DirectPam { service: "sudo" }
+                    }
+                    let badge = core.badge_text_for(active_kind, total_count)
+                    let allow_lbl = core.allow_label_for(active_kind, total_count)
+                    let deny_lbl = core.deny_label_for(active_kind, total_count)
+
+                    let b_idx = std.bytes.of_str(idx_s)
+                    let b_cmd = std.bytes.of_str(command_text)
+                    let b_badge = std.bytes.of_str(badge)
+                    let b_allow = std.bytes.of_str(allow_lbl)
+                    let b_deny = std.bytes.of_str(deny_lbl)
+                    UiBridge.stack_row(
+                        prompt_id,
+                        guard_ms,
+                        b_idx.view_of(),
+                        b_cmd.view_of(),
+                        b_badge.view_of(),
+                        b_allow.view_of(),
+                        b_deny.view_of(),
+                    )
+                }
+                core.SubmitEffect.AutoApprovedGrace { cookie } => {
+                    let cks: Vec<str> = [cookie]
+                    resolve_cookies(mut tickets, cks.view_of(), DECISION_APPROVED, "")
+                }
+                core.SubmitEffect.Queued { .. } => {}
+                core.SubmitEffect.RejectedOverflow { cookie, reason } => {
+                    let cks: Vec<str> = [cookie]
+                    resolve_cookies(mut tickets, cks.view_of(), DECISION_ABORTED, reason)
+                }
+            }
+        } else if kind == EV_CANCEL_AUTH {
+            let cookie = read_ev_str(1)
+            let removed_pos: u64 = 0
+            if sched.active is .Some(a) {
+                for i in 0..a.stacked.len() {
+                    if a.stacked[i].cookie == cookie {
+                        removed_pos = i
+                        break
+                    }
+                }
+            }
+            let eff = sched.cancel_cookie(cookie)
+            match eff {
+                core.CancelEffect.NotFound => {}
+                core.CancelEffect.RemovedFromQueue { cookie: ck } => {
+                    let cks: Vec<str> = [ck]
+                    resolve_cookies(mut tickets, cks.view_of(), DECISION_ABORTED, "Authentication cancelled")
+                }
+                core.CancelEffect.RemovedStackedItem { prompt_id, cookie: ck, remaining_count } => {
+                    let cks: Vec<str> = [ck]
+                    resolve_cookies(mut tickets, cks.view_of(), DECISION_ABORTED, "Authentication cancelled")
+                    if sched.active is .Some(a) {
+                        let badge = core.badge_text_for(a.primary_request.kind, remaining_count)
+                        let allow_lbl = core.allow_label_for(a.primary_request.kind, remaining_count)
+                        let deny_lbl = core.deny_label_for(a.primary_request.kind, remaining_count)
+                        let bb = std.bytes.of_str(badge)
+                        let ba = std.bytes.of_str(allow_lbl)
+                        let bd = std.bytes.of_str(deny_lbl)
+                        UiBridge.remove_stack_row(prompt_id, removed_pos, bb.view_of(), ba.view_of(), bd.view_of())
+                    }
+                }
+                core.CancelEffect.ClosedActive { settled_cookies, next_present, .. } => {
+                    if active_cancel_id != 0 {
+                        AgentSys.cancel_trigger(active_cancel_id)
+                        active_cancel_id = 0
+                    }
+                    UiBridge.close()
+                    resolve_cookies(mut tickets, settled_cookies.view_of(), DECISION_ABORTED, "Authentication cancelled")
+                    if next_present is .Some(nxt) {
+                        present_overlay(
+                            nxt.prompt_id,
+                            nxt.primary_request,
+                            guard_ms,
+                            false,
+                            theme_override,
+                            default_user_theme,
+                        )
+                    }
+                }
+            }
+        } else if kind == EV_UI_DENY {
+            let prompt_id = ev_id
+            if active_cancel_id != 0 {
+                AgentSys.cancel_trigger(active_cancel_id)
+                active_cancel_id = 0
+            }
+            let fin = sched.finish_active(prompt_id, false, now_ms)
+            if !fin.settled_cookies.is_empty() {
+                UiBridge.close()
+                resolve_cookies(mut tickets, fin.settled_cookies.view_of(), DECISION_USER_DENIED, "Denied by user")
+                if demo {
+                    UiBridge.quit()
+                    break
+                }
+                if fin.next_present is .Some(nxt) {
+                    present_overlay(
+                        nxt.prompt_id,
+                        nxt.primary_request,
+                        guard_ms,
+                        false,
+                        theme_override,
+                        default_user_theme,
+                    )
+                }
+            }
+        } else if kind == EV_UI_ALLOW {
+            let prompt_id = ev_id
+            let is_matching = if sched.active is .Some(a) { a.prompt_id == prompt_id } else { false }
+            if !is_matching {
+                continue
+            }
+            let is_direct_or_demo = if demo {
+                true
+            } else if sched.active is .Some(a) {
+                a.primary_request.kind is core.AuthKind.DirectPam { .. }
+            } else {
+                false
+            }
+
+            if is_direct_or_demo {
+                let fin = sched.finish_active(prompt_id, true, now_ms)
+                UiBridge.close()
+                resolve_cookies(mut tickets, fin.settled_cookies.view_of(), DECISION_APPROVED, "")
+                if demo {
+                    UiBridge.quit()
+                    break
+                }
+                if fin.next_present is .Some(nxt) {
+                    present_overlay(
+                        nxt.prompt_id,
+                        nxt.primary_request,
+                        guard_ms,
+                        false,
+                        theme_override,
+                        default_user_theme,
+                    )
+                }
+            } else if sched.active is .Some(a) {
+                if active_cancel_id != 0 {
+                    continue
+                }
+                let busy_b = std.bytes.of_str("Authorizing...")
+                UiBridge.set_busy(prompt_id, busy_b.view_of())
+
+                let cid = AgentSys.cancel_create()
+                if cid == 0 {
+                    let eb = std.bytes.of_str("failed to allocate helper session")
+                    UiBridge.set_retry(prompt_id, eb.view_of())
+                    continue
+                }
+                active_cancel_id = cid
+
+                let kept_h: Vec<u64> = []
+                for i in 0..helper_handles.len() {
+                    let h = helper_handles[i]
+                    if AgentSys.thread_is_done(h) != 0 {
+                        let _ = AgentSys.thread_join(h, mut dummy_buf.items.slice_mut(0, 8), mut dummy_len)
+                    } else {
+                        kept_h.push(h)
+                    }
+                }
+                helper_handles = kept_h
+
+                let ub = std.bytes.of_str(a.primary_request.target_user)
+                let cb = std.bytes.of_str(a.primary_request.cookie)
+                let hh = AgentSys.thread_spawn(
+                    THREAD_HELPER,
+                    prompt_id,
+                    cid,
+                    0,
+                    0,
+                    ub.view_of(),
+                    cb.view_of(),
+                    empty.view_of(),
+                    empty.view_of(),
+                )
+                if hh == 0 {
+                    AgentSys.cancel_free(cid)
+                    active_cancel_id = 0
+                    let eb = std.bytes.of_str("failed to spawn helper thread")
+                    UiBridge.set_retry(prompt_id, eb.view_of())
+                } else {
+                    helper_handles.push(hh)
+                }
+            }
+        } else if kind == EV_UI_SUBMIT {
+            let secret = read_ev_secret_bytes(1)
+            if active_cancel_id != 0 {
+                AgentSys.cancel_supply_prompt(active_cancel_id, 1, secret.view_of())
+            }
+            zero_bytes(mut secret)
+        } else if kind == EV_HELPER_PROMPT {
+            let label = read_ev_str(1)
+            let is_cur = active_cancel_id != 0
+                && (active_cancel_id & 0x7fffffff).to_i32() == ev_aux
+                && (if sched.active is .Some(a) { a.prompt_id == ev_id } else { false })
+            if is_cur {
+                let lb = std.bytes.of_str(label)
+                UiBridge.show_input(ev_id, lb.view_of(), ev_flag)
+            }
+        } else if kind == EV_HELPER_STATUS {
+            let msg = read_ev_str(1)
+            let is_cur = active_cancel_id != 0
+                && (active_cancel_id & 0x7fffffff).to_i32() == ev_aux
+                && (if sched.active is .Some(a) { a.prompt_id == ev_id } else { false })
+            if is_cur {
+                let mb = std.bytes.of_str(msg)
+                UiBridge.set_status(ev_id, mb.view_of(), ev_flag)
+            }
+        } else if kind == EV_HELPER_DONE {
+            let prompt_id = ev_id
+            let msg = read_ev_str(1)
+            let is_cur = active_cancel_id != 0
+                && (active_cancel_id & 0x7fffffff).to_i32() == ev_aux
+                && (if sched.active is .Some(a) { a.prompt_id == prompt_id } else { false })
+            if !is_cur {
+                continue
+            }
+            active_cancel_id = 0
+            if ev_flag == HELPER_RES_SUCCESS {
+                let fin = sched.finish_active(prompt_id, true, now_ms)
+                UiBridge.close()
+                resolve_cookies(mut tickets, fin.settled_cookies.view_of(), DECISION_APPROVED, "")
+                if fin.next_present is .Some(nxt) {
+                    present_overlay(
+                        nxt.prompt_id,
+                        nxt.primary_request,
+                        guard_ms,
+                        false,
+                        theme_override,
+                        default_user_theme,
+                    )
+                }
+            } else if ev_flag == HELPER_RES_FAILURE || ev_flag == HELPER_RES_ERROR {
+                let err_text = if msg.is_empty() { "Authentication failed" } else { msg }
+                let eb = std.bytes.of_str(err_text)
+                UiBridge.set_retry(prompt_id, eb.view_of())
+            }
+        } else if kind == EV_QUIT {
+            exit_code = ev_flag
+            if active_cancel_id != 0 {
+                AgentSys.cancel_trigger(active_cancel_id)
+                active_cancel_id = 0
+            }
+            let all_cookies = sched.drain_all_cookies()
+            resolve_cookies(mut tickets, all_cookies.view_of(), DECISION_ABORTED, "Agent shutting down")
+            UiBridge.quit()
+            break
+        }
+    }
+    exit_code
+}

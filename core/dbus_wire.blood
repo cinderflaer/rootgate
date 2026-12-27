@@ -1,0 +1,810 @@
+namespace core
+
+// Pure Blood D-Bus v1 binary wire protocol encoder/decoder + SASL EXTERNAL helper.
+// Covers the exact freedesktop System Bus subset used by rootgate-agent:
+//   - org.freedesktop.DBus.Hello
+//   - org.freedesktop.login1.Manager.GetUser / Properties.Get("Display")
+//   - org.freedesktop.PolicyKit1.Authority.{Register,Unregister}AuthenticationAgent
+//   - org.freedesktop.PolicyKit1.AuthenticationAgent.{Begin,Cancel}Authentication
+//   - org.freedesktop.DBus.{Peer.Ping, Introspectable.Introspect}
+
+pub const DBUS_MSG_METHOD_CALL: u8 = 1
+pub const DBUS_MSG_METHOD_RETURN: u8 = 2
+pub const DBUS_MSG_ERROR: u8 = 3
+pub const DBUS_MSG_SIGNAL: u8 = 4
+
+pub const DBUS_HDR_PATH: u8 = 1
+pub const DBUS_HDR_INTERFACE: u8 = 2
+pub const DBUS_HDR_MEMBER: u8 = 3
+pub const DBUS_HDR_ERROR_NAME: u8 = 4
+pub const DBUS_HDR_REPLY_SERIAL: u8 = 5
+pub const DBUS_HDR_DESTINATION: u8 = 6
+pub const DBUS_HDR_SENDER: u8 = 7
+pub const DBUS_HDR_SIGNATURE: u8 = 8
+
+pub const POLKIT_AGENT_OBJECT_PATH: str = "/dev/xenoo/Rootgate/AuthAgent"
+pub const POLKIT_AGENT_INTERFACE: str = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+pub const POLKIT_ERROR_FAILED: str = "org.freedesktop.PolicyKit1.Error.Failed"
+pub const POLKIT_ERROR_CANCELLED: str = "org.freedesktop.PolicyKit1.Error.Cancelled"
+
+pub const POLKIT_AGENT_INTROSPECT_XML: str = """
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+    <method name="BeginAuthentication">
+      <arg name="action_id" type="s" direction="in"/>
+      <arg name="message" type="s" direction="in"/>
+      <arg name="icon_name" type="s" direction="in"/>
+      <arg name="details" type="a{ss}" direction="in"/>
+      <arg name="cookie" type="s" direction="in"/>
+      <arg name="identities" type="a(sa{sv})" direction="in"/>
+    </method>
+    <method name="CancelAuthentication">
+      <arg name="cookie" type="s" direction="in"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml_data" type="s" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
+
+@derive(Eq)
+pub struct DbusError {
+    pub reason: str
+}
+
+@derive(Eq)
+pub struct DbusMessage {
+    pub little_endian: bool
+    pub msg_type: u8
+    pub flags: u8
+    pub serial: u32
+    pub path: Option<str>
+    pub interface: Option<str>
+    pub member: Option<str>
+    pub error_name: Option<str>
+    pub reply_serial: Option<u32>
+    pub destination: Option<str>
+    pub sender: Option<str>
+    pub signature: str
+    pub body: Vec<u8>
+}
+
+@derive(Eq)
+pub struct BeginAuthCall {
+    pub action_id: str
+    pub message: str
+    pub icon_name: str
+    pub details: Map<str, str>
+    pub cookie: str
+    pub unix_user_uids: Vec<u32>
+}
+
+/// Formats the SASL EXTERNAL auth command for D-Bus Unix sockets.
+/// D-Bus expects hex-encoded ASCII decimal digits of the caller UID.
+pub fn format_sasl_external(uid: u32) -> str {
+    let dec: str = ""
+    std.text.push_u64(mut dec, uid.to_u64())
+    let uid_bytes = std.bytes.of_str(dec)
+    let hex = encode_hex_lower(uid_bytes.view_of())
+    "AUTH EXTERNAL ${hex}\r\n"
+}
+
+priv fn align_up(offset: u64, align: u64) -> u64 {
+    let rem = offset % align
+    if rem == 0 { offset } else { offset + (align - rem) }
+}
+
+priv fn pad_to(mut b: std.bytes.Bytes, align: u64) {
+    let target = align_up(b.len(), align)
+    while b.len() < target {
+        b.push_byte(0)
+    }
+}
+
+priv fn write_u32_le_at(mut b: std.bytes.Bytes, pos: u64, val: u32) {
+    let s = b.slice_mut(pos, pos + 4)
+    s[0] = (val & 0xff).to_u8()
+    s[1] = ((val >> 8) & 0xff).to_u8()
+    s[2] = ((val >> 16) & 0xff).to_u8()
+    s[3] = ((val >> 24) & 0xff).to_u8()
+}
+
+priv fn write_str(mut b: std.bytes.Bytes, s: str) {
+    pad_to(mut b, 4)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+priv fn write_sig(mut b: std.bytes.Bytes, sig: str) {
+    b.push_byte(sig.len().to_u8())
+    b.push_str(sig)
+    b.push_byte(0)
+}
+
+priv fn write_hdr_str_field(mut b: std.bytes.Bytes, code: u8, sig: str, value: str) {
+    pad_to(mut b, 8)
+    b.push_byte(code)
+    write_sig(mut b, sig)
+    write_str(mut b, value)
+}
+
+priv fn write_hdr_sig_field(mut b: std.bytes.Bytes, sig: str) {
+    pad_to(mut b, 8)
+    b.push_byte(DBUS_HDR_SIGNATURE)
+    write_sig(mut b, "g")
+    write_sig(mut b, sig)
+}
+
+priv fn write_hdr_u32_field(mut b: std.bytes.Bytes, code: u8, value: u32) {
+    pad_to(mut b, 8)
+    b.push_byte(code)
+    write_sig(mut b, "u")
+    pad_to(mut b, 4)
+    b.push_u32_le(value)
+}
+
+priv struct EncodeHeader {
+    msg_type: u8
+    serial: u32
+    path: Option<str>
+    interface: Option<str>
+    member: Option<str>
+    error_name: Option<str>
+    reply_serial: Option<u32>
+    destination: Option<str>
+    signature: Option<str>
+}
+
+priv fn encode_message(hdr: EncodeHeader, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + body.len())
+    // Fixed 12-byte D-Bus header (little-endian, version 1).
+    out.push_byte(0x6c) // 'l'
+    out.push_byte(hdr.msg_type)
+    out.push_byte(0) // flags
+    out.push_byte(1) // protocol version
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(hdr.serial)
+
+    // Header fields array length placeholder at offset 12.
+    let arr_len_pos = out.len()
+    out.push_u32_le(0)
+    let fields_start = out.len()
+
+    if hdr.path is .Some(v) {
+        write_hdr_str_field(mut out, DBUS_HDR_PATH, "o", v)
+    }
+    if hdr.interface is .Some(v) {
+        write_hdr_str_field(mut out, DBUS_HDR_INTERFACE, "s", v)
+    }
+    if hdr.member is .Some(v) {
+        write_hdr_str_field(mut out, DBUS_HDR_MEMBER, "s", v)
+    }
+    if hdr.error_name is .Some(v) {
+        write_hdr_str_field(mut out, DBUS_HDR_ERROR_NAME, "s", v)
+    }
+    if hdr.reply_serial is .Some(v) {
+        write_hdr_u32_field(mut out, DBUS_HDR_REPLY_SERIAL, v)
+    }
+    if hdr.destination is .Some(v) {
+        write_hdr_str_field(mut out, DBUS_HDR_DESTINATION, "s", v)
+    }
+    if hdr.signature is .Some(v) {
+        if !v.is_empty() {
+            write_hdr_sig_field(mut out, v)
+        }
+    }
+
+    let fields_len = (out.len() - fields_start).to_u32()
+    write_u32_le_at(mut out, arr_len_pos, fields_len)
+    pad_to(mut out, 8)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_hello(serial: u32) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_CALL,
+            serial: serial,
+            path: .Some("/org/freedesktop/DBus"),
+            interface: .Some("org.freedesktop.DBus"),
+            member: .Some("Hello"),
+            error_name: .None,
+            reply_serial: .None,
+            destination: .Some("org.freedesktop.DBus"),
+            signature: .None,
+        },
+        empty.view_of(),
+    )
+}
+
+pub fn encode_login1_get_user(serial: u32, uid: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(4)
+    body.push_u32_le(uid)
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_CALL,
+            serial: serial,
+            path: .Some("/org/freedesktop/login1"),
+            interface: .Some("org.freedesktop.login1.Manager"),
+            member: .Some("GetUser"),
+            error_name: .None,
+            reply_serial: .None,
+            destination: .Some("org.freedesktop.login1"),
+            signature: .Some("u"),
+        },
+        body.view_of(),
+    )
+}
+
+pub fn encode_login1_get_display(serial: u32, user_path: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64)
+    write_str(mut body, "org.freedesktop.login1.User")
+    write_str(mut body, "Display")
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_CALL,
+            serial: serial,
+            path: .Some(user_path.clone()),
+            interface: .Some("org.freedesktop.DBus.Properties"),
+            member: .Some("Get"),
+            error_name: .None,
+            reply_serial: .None,
+            destination: .Some("org.freedesktop.login1"),
+            signature: .Some("ss"),
+        },
+        body.view_of(),
+    )
+}
+
+priv fn write_unix_session_subject(mut body: std.bytes.Bytes, session_id: str) {
+    // Struct (s a{sv}) aligned to 8 bytes.
+    pad_to(mut body, 8)
+    write_str(mut body, "unix-session")
+    // Dict array a{sv}: 4-byte length, followed by 8-byte aligned dict entry.
+    pad_to(mut body, 4)
+    let dict_len_pos = body.len()
+    body.push_u32_le(0)
+    pad_to(mut body, 8)
+    let dict_start = body.len()
+    write_str(mut body, "session-id")
+    write_sig(mut body, "s")
+    write_str(mut body, session_id)
+    let dict_len = (body.len() - dict_start).to_u32()
+    write_u32_le_at(mut body, dict_len_pos, dict_len)
+}
+
+pub fn encode_register_agent(
+    serial: u32,
+    session_id: str,
+    locale: str,
+    object_path: str,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(192)
+    write_unix_session_subject(mut body, session_id)
+    write_str(mut body, locale)
+    write_str(mut body, object_path)
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_CALL,
+            serial: serial,
+            path: .Some("/org/freedesktop/PolicyKit1/Authority"),
+            interface: .Some("org.freedesktop.PolicyKit1.Authority"),
+            member: .Some("RegisterAuthenticationAgent"),
+            error_name: .None,
+            reply_serial: .None,
+            destination: .Some("org.freedesktop.PolicyKit1"),
+            signature: .Some("(sa{sv})ss"),
+        },
+        body.view_of(),
+    )
+}
+
+pub fn encode_unregister_agent(
+    serial: u32,
+    session_id: str,
+    object_path: str,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128)
+    write_unix_session_subject(mut body, session_id)
+    write_str(mut body, object_path)
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_CALL,
+            serial: serial,
+            path: .Some("/org/freedesktop/PolicyKit1/Authority"),
+            interface: .Some("org.freedesktop.PolicyKit1.Authority"),
+            member: .Some("UnregisterAuthenticationAgent"),
+            error_name: .None,
+            reply_serial: .None,
+            destination: .Some("org.freedesktop.PolicyKit1"),
+            signature: .Some("(sa{sv})s"),
+        },
+        body.view_of(),
+    )
+}
+
+priv fn clone_opt_str(v: Option<str>) -> Option<str> {
+    if v is .Some(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn encode_method_return_empty(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<str>,
+) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_RETURN,
+            serial: serial,
+            path: .None,
+            interface: .None,
+            member: .None,
+            error_name: .None,
+            reply_serial: .Some(reply_serial),
+            destination: clone_opt_str(destination),
+            signature: .None,
+        },
+        empty.view_of(),
+    )
+}
+
+pub fn encode_method_return_string(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<str>,
+    value: str,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(value.len() + 8)
+    write_str(mut body, value)
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_METHOD_RETURN,
+            serial: serial,
+            path: .None,
+            interface: .None,
+            member: .None,
+            error_name: .None,
+            reply_serial: .Some(reply_serial),
+            destination: clone_opt_str(destination),
+            signature: .Some("s"),
+        },
+        body.view_of(),
+    )
+}
+
+pub fn encode_error_reply(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<str>,
+    error_name: str,
+    message: str,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(message.len() + 8)
+    write_str(mut body, message)
+    encode_message(
+        EncodeHeader {
+            msg_type: DBUS_MSG_ERROR,
+            serial: serial,
+            path: .None,
+            interface: .None,
+            member: .None,
+            error_name: .Some(error_name.clone()),
+            reply_serial: .Some(reply_serial),
+            destination: clone_opt_str(destination),
+            signature: .Some("s"),
+        },
+        body.view_of(),
+    )
+}
+
+// --- Decoding ---
+
+@derive(Copy)
+priv struct WireReader {
+    pos: u64
+    little_endian: bool
+}
+
+priv fn read_u8(data: [u8], mut r: WireReader) -> u8 fails { DbusError } {
+    if r.pos >= data.len() {
+        fail DbusError { reason: "unexpected EOF reading byte" }
+    }
+    let v = data[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn read_u16(data: [u8], mut r: WireReader) -> u16 fails { DbusError } {
+    r.pos = align_up(r.pos, 2)
+    if r.pos + 2 > data.len() {
+        fail DbusError { reason: "unexpected EOF reading u16" }
+    }
+    let b0 = data[r.pos].to_u16()
+    let b1 = data[r.pos + 1].to_u16()
+    r.pos += 2
+    if r.little_endian { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+}
+
+priv fn read_u32(data: [u8], mut r: WireReader) -> u32 fails { DbusError } {
+    r.pos = align_up(r.pos, 4)
+    if r.pos + 4 > data.len() {
+        fail DbusError { reason: "unexpected EOF reading u32" }
+    }
+    let b0 = data[r.pos].to_u32()
+    let b1 = data[r.pos + 1].to_u32()
+    let b2 = data[r.pos + 2].to_u32()
+    let b3 = data[r.pos + 3].to_u32()
+    r.pos += 4
+    if r.little_endian {
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    } else {
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+}
+
+priv fn read_u64(data: [u8], mut r: WireReader) -> u64 fails { DbusError } {
+    r.pos = align_up(r.pos, 8)
+    if r.pos + 8 > data.len() {
+        fail DbusError { reason: "unexpected EOF reading u64" }
+    }
+    let lo = read_u32(data, mut r)?.to_u64()
+    let hi = read_u32(data, mut r)?.to_u64()
+    if r.little_endian { lo | (hi << 32) } else { (lo << 32) | hi }
+}
+
+priv fn read_str(data: [u8], mut r: WireReader) -> str fails { DbusError } {
+    let slen = read_u32(data, mut r)?.to_u64()
+    if r.pos + slen + 1 > data.len() {
+        fail DbusError { reason: "unexpected EOF reading string" }
+    }
+    let slice = data[r.pos..r.pos + slen]
+    let nul = data[r.pos + slen]
+    if nul != 0 {
+        fail DbusError { reason: "missing NUL terminator on D-Bus string" }
+    }
+    r.pos += slen + 1
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail DbusError { reason: "invalid UTF-8 in D-Bus string" }
+    }
+    s
+}
+
+priv fn read_sig(data: [u8], mut r: WireReader) -> str fails { DbusError } {
+    let slen = read_u8(data, mut r)?.to_u64()
+    if r.pos + slen + 1 > data.len() {
+        fail DbusError { reason: "unexpected EOF reading signature" }
+    }
+    let slice = data[r.pos..r.pos + slen]
+    let nul = data[r.pos + slen]
+    if nul != 0 {
+        fail DbusError { reason: "missing NUL terminator on D-Bus signature" }
+    }
+    r.pos += slen + 1
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail DbusError { reason: "invalid UTF-8 in D-Bus signature" }
+    }
+    s
+}
+
+priv fn sig_alignment(sig: str, pos: u64) -> u64 {
+    if pos >= sig.len() {
+        return 1
+    }
+    let b = sig.byte(pos)
+    if b == 0x79 || b == 0x67 || b == 0x76 {
+        1
+    } else if b == 0x6e || b == 0x71 {
+        2
+    } else if b == 0x62 || b == 0x69 || b == 0x75 || b == 0x73 || b == 0x6f || b == 0x68 || b == 0x61 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Returns the end index (exclusive) of one complete D-Bus single type starting at `pos`.
+priv fn sig_next_complete(sig: str, pos: u64) -> u64 fails { DbusError } {
+    if pos >= sig.len() {
+        fail DbusError { reason: "empty type signature" }
+    }
+    let b = sig.byte(pos)
+    if b == 0x61 {
+        // 'a' array
+        return sig_next_complete(sig, pos + 1)?
+    }
+    if b == 0x28 || b == 0x7b {
+        // '(' struct or '{' dict entry
+        let close: u8 = if b == 0x28 { 0x29 } else { 0x7d }
+        let cur = pos + 1
+        while cur < sig.len() && sig.byte(cur) != close {
+            cur = sig_next_complete(sig, cur)?
+        }
+        if cur >= sig.len() {
+            fail DbusError { reason: "unclosed container signature" }
+        }
+        return cur + 1
+    }
+    pos + 1
+}
+
+/// Skips one D-Bus value of complete type `sig[sig_pos..]` in `data`.
+priv fn skip_typed_value(
+    data: [u8],
+    mut r: WireReader,
+    sig: str,
+    sig_pos: u64,
+    depth: u64,
+) -> u64 fails { DbusError } {
+    if depth > 32 {
+        fail DbusError { reason: "D-Bus variant nesting depth exceeded" }
+    }
+    if sig_pos >= sig.len() {
+        fail DbusError { reason: "unexpected end of type signature" }
+    }
+    let b = sig.byte(sig_pos)
+    if b == 0x79 {
+        let _ = read_u8(data, mut r)?
+        return sig_pos + 1
+    }
+    if b == 0x6e || b == 0x71 {
+        let _ = read_u16(data, mut r)?
+        return sig_pos + 1
+    }
+    if b == 0x62 || b == 0x69 || b == 0x75 || b == 0x68 {
+        let _ = read_u32(data, mut r)?
+        return sig_pos + 1
+    }
+    if b == 0x78 || b == 0x74 || b == 0x64 {
+        let _ = read_u64(data, mut r)?
+        return sig_pos + 1
+    }
+    if b == 0x73 || b == 0x6f {
+        let _ = read_str(data, mut r)?
+        return sig_pos + 1
+    }
+    if b == 0x67 {
+        let _ = read_sig(data, mut r)?
+        return sig_pos + 1
+    }
+    if b == 0x76 {
+        let vsig = read_sig(data, mut r)?
+        let _ = skip_typed_value(data, mut r, vsig, 0, depth + 1)?
+        return sig_pos + 1
+    }
+    if b == 0x61 {
+        let elem_align = sig_alignment(sig, sig_pos + 1)
+        let arr_len = read_u32(data, mut r)?.to_u64()
+        r.pos = align_up(r.pos, elem_align)
+        let end_pos = r.pos + arr_len
+        if end_pos > data.len() {
+            fail DbusError { reason: "D-Bus array exceeds message bounds" }
+        }
+        r.pos = end_pos
+        return sig_next_complete(sig, sig_pos + 1)?
+    }
+    if b == 0x28 || b == 0x7b {
+        let close: u8 = if b == 0x28 { 0x29 } else { 0x7d }
+        r.pos = align_up(r.pos, 8)
+        let cur = sig_pos + 1
+        while cur < sig.len() && sig.byte(cur) != close {
+            cur = skip_typed_value(data, mut r, sig, cur, depth + 1)?
+        }
+        if cur >= sig.len() {
+            fail DbusError { reason: "unclosed D-Bus struct/dict" }
+        }
+        return cur + 1
+    }
+    fail DbusError { reason: "unsupported D-Bus type byte" }
+}
+
+/// Given the first >= 16 bytes of a D-Bus wire frame, computes the total message byte length.
+pub fn dbus_frame_total_len(prefix: [u8]) -> u64 fails { DbusError } {
+    if prefix.len() < 16 {
+        fail DbusError { reason: "need at least 16 bytes for D-Bus header" }
+    }
+    let endian = prefix[0]
+    if endian != 0x6c && endian != 0x42 {
+        fail DbusError { reason: "invalid D-Bus endianness byte" }
+    }
+    let le = endian == 0x6c
+    let r = WireReader { pos: 4, little_endian: le }
+    let body_len = read_u32(prefix, mut r)?.to_u64()
+    let _serial = read_u32(prefix, mut r)?
+    let fields_len = read_u32(prefix, mut r)?.to_u64()
+    let header_end = align_up(16 + fields_len, 8)
+    let total = header_end + body_len
+    if total > 16 * 1024 * 1024 {
+        fail DbusError { reason: "D-Bus message exceeds 16 MiB safety limit" }
+    }
+    total
+}
+
+pub fn decode_message(frame: [u8]) -> DbusMessage fails { DbusError } {
+    if frame.len() < 16 {
+        fail DbusError { reason: "truncated D-Bus message" }
+    }
+    let endian = frame[0]
+    if endian != 0x6c && endian != 0x42 {
+        fail DbusError { reason: "invalid D-Bus endianness" }
+    }
+    let le = endian == 0x6c
+    let msg_type = frame[1]
+    let flags = frame[2]
+    let version = frame[3]
+    if version != 1 {
+        fail DbusError { reason: "unsupported D-Bus protocol version" }
+    }
+
+    let r = WireReader { pos: 4, little_endian: le }
+    let body_len = read_u32(frame, mut r)?.to_u64()
+    let serial = read_u32(frame, mut r)?
+    let fields_len = read_u32(frame, mut r)?.to_u64()
+    let fields_end = 16 + fields_len
+    let body_start = align_up(fields_end, 8)
+    if body_start + body_len > frame.len() {
+        fail DbusError { reason: "truncated D-Bus message body" }
+    }
+
+    let path: Option<str> = .None
+    let interface: Option<str> = .None
+    let member: Option<str> = .None
+    let error_name: Option<str> = .None
+    let reply_serial: Option<u32> = .None
+    let destination: Option<str> = .None
+    let sender: Option<str> = .None
+    let signature: str = ""
+
+    while r.pos < fields_end {
+        r.pos = align_up(r.pos, 8)
+        if r.pos >= fields_end {
+            break
+        }
+        let code = read_u8(frame, mut r)?
+        let vsig = read_sig(frame, mut r)?
+        if code == DBUS_HDR_PATH && vsig == "o" {
+            path = .Some(read_str(frame, mut r)?)
+        } else if code == DBUS_HDR_INTERFACE && vsig == "s" {
+            interface = .Some(read_str(frame, mut r)?)
+        } else if code == DBUS_HDR_MEMBER && vsig == "s" {
+            member = .Some(read_str(frame, mut r)?)
+        } else if code == DBUS_HDR_ERROR_NAME && vsig == "s" {
+            error_name = .Some(read_str(frame, mut r)?)
+        } else if code == DBUS_HDR_REPLY_SERIAL && vsig == "u" {
+            reply_serial = .Some(read_u32(frame, mut r)?)
+        } else if code == DBUS_HDR_DESTINATION && vsig == "s" {
+            destination = .Some(read_str(frame, mut r)?)
+        } else if code == DBUS_HDR_SENDER && vsig == "s" {
+            sender = .Some(read_str(frame, mut r)?)
+        } else if code == DBUS_HDR_SIGNATURE && vsig == "g" {
+            signature = read_sig(frame, mut r)?
+        } else {
+            let _ = skip_typed_value(frame, mut r, vsig, 0, 0)?
+        }
+    }
+
+    let body_bytes = std.bytes.Bytes.with_capacity(body_len)
+    body_bytes.push_bytes(frame[body_start..body_start + body_len])
+
+    DbusMessage {
+        little_endian: le,
+        msg_type: msg_type,
+        flags: flags,
+        serial: serial,
+        path: path,
+        interface: interface,
+        member: member,
+        error_name: error_name,
+        reply_serial: reply_serial,
+        destination: destination,
+        sender: sender,
+        signature: signature,
+        body: std.bytes.Bytes.into_vec(move body_bytes),
+    }
+}
+
+pub fn decode_single_string_body(msg: DbusMessage) -> str fails { DbusError } {
+    let r = WireReader { pos: 0, little_endian: msg.little_endian }
+    read_str(msg.body.view_of(), mut r)?
+}
+
+/// Decodes `org.freedesktop.DBus.Properties.Get("org.freedesktop.login1.User", "Display")`
+/// which returns a variant holding `(so)` -> `(session_id, object_path)`.
+pub fn decode_login1_display_body(msg: DbusMessage) -> str fails { DbusError } {
+    let data = msg.body.view_of()
+    let r = WireReader { pos: 0, little_endian: msg.little_endian }
+    let vsig = read_sig(data, mut r)?
+    if vsig != "(so)" {
+        fail DbusError { reason: "unexpected Display property signature: ${vsig}" }
+    }
+    r.pos = align_up(r.pos, 8)
+    let session_id = read_str(data, mut r)?
+    let _obj_path = read_str(data, mut r)?
+    session_id
+}
+
+/// Decodes `BeginAuthentication(s action_id, s message, s icon_name, a{ss} details, s cookie, a(sa{sv}) identities)`.
+pub fn decode_begin_authentication(msg: DbusMessage) -> BeginAuthCall fails { DbusError } {
+    let data = msg.body.view_of()
+    let r = WireReader { pos: 0, little_endian: msg.little_endian }
+
+    let action_id = read_str(data, mut r)?
+    let message = read_str(data, mut r)?
+    let icon_name = read_str(data, mut r)?
+
+    // a{ss} details
+    let details: Map<str, str> = Map.new()
+    let det_len = read_u32(data, mut r)?.to_u64()
+    r.pos = align_up(r.pos, 8)
+    let det_end = r.pos + det_len
+    if det_end > data.len() {
+        fail DbusError { reason: "details dict exceeds message bounds" }
+    }
+    while r.pos < det_end {
+        r.pos = align_up(r.pos, 8)
+        if r.pos >= det_end {
+            break
+        }
+        let k = read_str(data, mut r)?
+        let v = read_str(data, mut r)?
+        details.insert(move k, move v)
+    }
+
+    let cookie = read_str(data, mut r)?
+
+    // a(sa{sv}) identities
+    let uids: Vec<u32> = []
+    let id_len = read_u32(data, mut r)?.to_u64()
+    r.pos = align_up(r.pos, 8)
+    let id_end = r.pos + id_len
+    if id_end > data.len() {
+        fail DbusError { reason: "identities array exceeds message bounds" }
+    }
+    while r.pos < id_end {
+        r.pos = align_up(r.pos, 8)
+        if r.pos >= id_end {
+            break
+        }
+        let kind = read_str(data, mut r)?
+        let props_len = read_u32(data, mut r)?.to_u64()
+        r.pos = align_up(r.pos, 8)
+        let props_end = r.pos + props_len
+        if props_end > id_end {
+            fail DbusError { reason: "identity props dict exceeds array bounds" }
+        }
+        while r.pos < props_end {
+            r.pos = align_up(r.pos, 8)
+            if r.pos >= props_end {
+                break
+            }
+            let pkey = read_str(data, mut r)?
+            let vsig = read_sig(data, mut r)?
+            if kind == "unix-user" && pkey == "uid" && vsig == "u" {
+                let uid_val = read_u32(data, mut r)?
+                uids.push(uid_val)
+            } else {
+                let _ = skip_typed_value(data, mut r, vsig, 0, 0)?
+            }
+        }
+    }
+
+    BeginAuthCall {
+        action_id: action_id,
+        message: message,
+        icon_name: icon_name,
+        details: details,
+        cookie: cookie,
+        unix_user_uids: uids,
+    }
+}
