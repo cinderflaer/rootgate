@@ -1,6 +1,6 @@
 # rootgate
 
-A stylizable, Windows-UAC-style system-wide Polkit and `sudo` elevation agent for Linux/Wayland — written in **Blood `v0.0.24`**.
+A stylizable, Windows-UAC-style system-wide Polkit and `sudo` elevation agent for Linux/Wayland — written in **Blood `v0.0.25`**.
 
 Instead of typing a root/sudo password on every elevation, `rootgate` intercepts system Polkit requests (`pkexec`, `gparted`, `virt-manager`, `systemctl`, or any custom app wrapped with `pkexec`) and `sudo` requests, presenting a full-screen dimmed Wayland overlay (`wlr-layer-shell` + GTK4 CSS) with **Allow / Deny** consent.
 
@@ -71,7 +71,7 @@ yay -S rootgate
 paru -S rootgate
 ```
 
-The package builds directly from source with Blood `v0.0.24` + Clang and automatically:
+The package builds directly from source with Blood `v0.0.25` + Clang and automatically:
 
 - Installs `/usr/bin/rootgate-agent`, `/usr/lib/security/pam_rootgate.so`, and `/usr/lib/systemd/user/rootgate-agent.service`
 - Configures `/etc/pam.d/polkit-1` and `/etc/pam.d/sudo` with `pam_rootgate.so` (cleanly falling back to password authentication over SSH, TTY, or whenever the agent is stopped)
