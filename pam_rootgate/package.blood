@@ -1,14 +1,13 @@
 Package {
     name: "pam_rootgate"
-    version: "0.2.0"
+    version: "0.2.1"
     deps: [
         Dep { name: "core" }
     ]
     ffi: Ffi {
         symbols: ["rg_pam_*", "pam_sm_authenticate", "pam_sm_setcred"]
-        common: Link {
-            c_sources: ["c/pam_shim.c"]
-            libs: ["pam"]
-        }
+        links: [
+            Link { c_sources: ["c/pam_shim.c"], libs: ["pam"] }
+        ]
     }
 }

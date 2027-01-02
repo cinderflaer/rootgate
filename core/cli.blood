@@ -2,7 +2,7 @@ namespace core
 
 // Pure Blood CLI argument parser for rootgate-agent.
 
-pub const ROOTGATE_VERSION: str = "0.2.0"
+pub const ROOTGATE_VERSION: str = "0.2.1"
 pub const DEFAULT_GUARD_MS: u64 = 300
 pub const MIN_PRODUCTION_GUARD_MS: u64 = 100
 

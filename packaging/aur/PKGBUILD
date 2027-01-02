@@ -1,9 +1,9 @@
 # Maintainer: cinderflaer <https://github.com/cinderflaer>
 
 pkgname=rootgate
-pkgver=0.2.0
-pkgrel=2
-_bloodver=0.0.26
+pkgver=0.2.1
+pkgrel=1
+_bloodver=0.0.30
 pkgdesc="Stylizable Windows-UAC-style Polkit and sudo elevation agent for Linux/Wayland"
 arch=('x86_64' 'aarch64')
 url="https://github.com/cinderflaer/rootgate"
@@ -34,8 +34,8 @@ noextract=(
   "blood-${_bloodver}-linux-arm64.tar.gz"
 )
 sha256sums=('0acb6086a76471d6b1921a8983d5b0906aae77a4b6bdac77f967cd42b9e2b29b')
-sha256sums_x86_64=('48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6')
-sha256sums_aarch64=('5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870')
+sha256sums_x86_64=('634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab')
+sha256sums_aarch64=('db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387')
 
 prepare() {
   local blood_arch

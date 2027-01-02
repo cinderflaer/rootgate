@@ -1,5 +1,5 @@
 {
-  description = "rootgate — stylizable Windows-UAC-style Polkit & sudo elevation agent for Linux/Wayland (Pure Blood v0.0.26)";
+  description = "rootgate — stylizable Windows-UAC-style Polkit & sudo elevation agent for Linux/Wayland (Pure Blood v0.0.30)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -10,16 +10,16 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
-      bloodVersion = "0.0.26";
+      bloodVersion = "0.0.30";
       bloodPins = {
         x86_64-linux = {
           host = "linux-x86_64";
-          sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
+          sha256 = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab";
           ldName = "ld-linux-x86-64.so.2";
         };
         aarch64-linux = {
           host = "linux-arm64";
-          sha256 = "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870";
+          sha256 = "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387";
           ldName = "ld-linux-aarch64.so.1";
         };
       };
@@ -35,7 +35,7 @@
 
           rootgate = pkgs.stdenv.mkDerivation {
             pname = "rootgate";
-            version = "0.2.0";
+            version = "0.2.1";
             src = self;
 
             nativeBuildInputs = with pkgs; [
@@ -69,7 +69,7 @@
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME" "$TMPDIR/blood-toolchain" "$TMPDIR/blood-cache" build
 
-              # Unpack Blood 0.0.26 preserving std-store mtimes; patchelf --set-interpreter
+              # Unpack Blood 0.0.30 preserving std-store mtimes; patchelf --set-interpreter
               # keeps ELF NT_GNU_BUILD_ID intact so std-store verification passes in the pure Nix sandbox.
               tar -xzf "${bloodTarball}" -C "$TMPDIR/blood-toolchain"
               chmod u+w "$TMPDIR/blood-toolchain/blood"
