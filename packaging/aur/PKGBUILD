@@ -33,7 +33,7 @@ noextract=(
   "blood-${_bloodver}-linux-x86_64.tar.gz"
   "blood-${_bloodver}-linux-arm64.tar.gz"
 )
-sha256sums=('0acb6086a76471d6b1921a8983d5b0906aae77a4b6bdac77f967cd42b9e2b29b')
+sha256sums=('18a031cccdd873bd1a5b5f33e4549c781b7a049e38f142fe825e63bd0fe14343')
 sha256sums_x86_64=('634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab')
 sha256sums_aarch64=('db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387')
 
